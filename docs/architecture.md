@@ -10,12 +10,13 @@ The resourcing manager uses the assistant to ask staffing questions and request 
 C4Context
   title C4 L1 · Resourcing Assistant system context
 
-  Person(manager, "Resourcing Manager", "Asks staffing questions and confirms or rejects proposed soft bookings.")
-  System(assistant, "Resourcing Assistant", "Answers grounded staffing questions and creates a soft booking only after confirmation.")
-  System_Ext(foundry, "Azure AI Foundry", "Provides gpt-4.1-mini for reasoning and text-embedding-3-small for semantic retrieval.")
+  Person(manager, "Resourcing Manager", "Asks staffing questions; reviews booking proposals.")
+  System(assistant, "Resourcing Assistant", "Answers grounded questions and creates bookings after confirmation.")
+  System_Ext(foundry, "Azure AI Foundry", "Chat reasoning and text embeddings.")
 
-  Rel(manager, assistant, "Asks questions; reviews and confirms booking proposals", "Web chat")
-  Rel(assistant, foundry, "Uses chat and embedding models", "HTTPS / Azure OpenAI API")
+  Rel(manager, assistant, "Uses chat")
+  Rel(assistant, foundry, "Calls models")
+  UpdateLayoutConfig($c4ShapeInRow="1", $c4BoundaryInRow="1")
 ```
 
 ## Level 2 · Containers
@@ -30,19 +31,20 @@ C4Container
   System_Ext(foundry, "Azure AI Foundry", "gpt-4.1-mini and text-embedding-3-small")
 
   System_Boundary(system, "Resourcing Assistant · local take-home") {
-    Container(web, "Chat UI", "React, Vite", "Sends messages, restores thread history and renders text, tables, SQL and booking confirmations.")
-    Container(api, "API and agent", "Python 3.11, FastAPI, LangGraph, DSPy", "Validates requests, routes agent work, manages conversation state and gates booking writes.")
-    ContainerDb(psa, "Operational PSA database", "SQLite", "Copy of source.sqlite; source rows plus auxiliary action receipts. Only confirmed soft bookings are inserted into supplied tables.")
-    ContainerDb(checkpoints, "Graph checkpoints", "SQLite", "Persists LangGraph state by thread so pending actions survive API restarts.")
-    ContainerDb(semanticIndex, "Semantic index", "SQLite", "Caches embeddings for bios, engagement summaries and risk descriptions.")
+    Container(web, "Chat UI", "React, Vite", "Sends messages and renders typed response blocks.")
+    Container(api, "API and agent", "Python, FastAPI, LangGraph, DSPy", "Routes requests, persists threads and controls booking writes.")
+    ContainerDb(psa, "Operational PSA database", "SQLite", "Seed data and receipts; only confirmed soft bookings are inserted into supplied tables.")
+    ContainerDb(checkpoints, "Graph checkpoints", "SQLite", "Thread state and pending actions survive API restarts.")
+    ContainerDb(semanticIndex, "Semantic index", "SQLite", "Cached vectors for bios, summaries and risks.")
   }
 
-  Rel(manager, web, "Uses", "Browser")
-  Rel(web, api, "Creates threads, sends messages and decisions", "HTTP / JSON")
-  Rel(api, psa, "Reads facts; writes confirmed soft bookings", "SQLite")
-  Rel(api, checkpoints, "Reads and writes graph state", "LangGraph SQLite checkpointer")
-  Rel(api, semanticIndex, "Reads and refreshes cached embeddings", "SQLite")
-  Rel(api, foundry, "Calls reasoning and embedding deployments", "HTTPS / Azure OpenAI API")
+  Rel(manager, web, "Uses")
+  Rel(web, api, "Messages / decisions", "HTTP JSON")
+  Rel(api, psa, "Read facts / write booking")
+  Rel(api, checkpoints, "Thread state")
+  Rel(api, semanticIndex, "Cached vectors")
+  Rel(api, foundry, "Chat / embeddings", "HTTPS")
+  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
 ```
 
 ## Level 3 · Backend components
@@ -53,35 +55,32 @@ The component view expands the Python API-and-agent container. The model interpr
 C4Component
   title C4 L3 · API and agent components
 
-  Container(web, "Chat UI", "React, Vite", "Conversation interface and typed response rendering.")
-  ContainerDb(psa, "Operational PSA database", "SQLite", "Copied PSA source data and action receipts.")
-  ContainerDb(checkpoints, "Graph checkpoints", "SQLite", "Persistent LangGraph thread state.")
-  ContainerDb(semanticIndex, "Semantic index", "SQLite", "Cached source-text embeddings.")
-  System_Ext(foundry, "Azure AI Foundry", "Chat and embedding model deployments.")
+  Container(web, "Chat UI", "React/Vite", "Conversation interface.")
+  ContainerDb(data, "Local SQLite files", "SQLite", "Separate operational PSA, checkpoint and semantic-index files.")
+  System_Ext(foundry, "Azure AI Foundry", "Chat and embedding deployments.")
 
   Container_Boundary(backend, "Python API and agent process") {
-    Component(routes, "Thread API", "FastAPI + Pydantic", "Creates threads, handles messages, returns history and accepts booking decisions.")
-    Component(graph, "Conversation graph", "LangGraph", "Owns conditional routing, state transitions, interrupt and resume behavior.")
-    Component(modelSteps, "Reasoning modules", "DSPy + Pydantic", "Interprets requests, plans semantic searches and assesses supplied evidence.")
-    Component(sqlOps, "Structured query operations", "Parameterized SQLite", "Runs the fixed factual query families and returns result rows with SQL and parameters.")
-    Component(semantic, "Semantic retrieval", "Azure embeddings + local similarity", "Retrieves free-text evidence, then verifies candidate facts against the PSA database.")
-    Component(booking, "Booking action", "Python + SQLite transaction", "Validates the pending action; inserts one confirmed soft booking and receipt atomically, or records rejection.")
-    Component(checkpoint, "Checkpoint adapter", "LangGraph SQLiteSaver", "Persists and restores graph state for each thread.")
+    Component(routes, "Thread API", "FastAPI/Pydantic", "Thread, message and confirmation endpoints.")
+    Component(graph, "Conversation graph", "LangGraph", "Routes requests and interrupts/resumes confirmed actions.")
+    Component(modelSteps, "Reasoning modules", "DSPy/Pydantic", "Interprets, plans semantic searches and assesses evidence.")
+    Component(sqlOps, "Structured queries", "Parameterized SQLite", "Runs fixed factual queries and returns SQL with results.")
+    Component(semantic, "Semantic retrieval", "Azure embeddings + local similarity", "Retrieves text and verifies candidate facts.")
+    Component(booking, "Booking action", "Python/SQLite transaction", "Writes one confirmed booking and receipt, or records rejection.")
   }
 
-  Rel(web, routes, "Sends messages and confirmation decisions", "HTTP / JSON")
-  Rel(routes, graph, "Invokes graph and resumes pending actions", "In-process")
-  Rel(graph, modelSteps, "Requests interpretation, planning and evidence assessment", "DSPy modules")
-  Rel(graph, sqlOps, "Dispatches validated factual operations", "In-process")
-  Rel(graph, semantic, "Dispatches semantic requests", "In-process")
-  Rel(graph, booking, "Pauses for confirmation, then resumes the action", "In-process")
-  Rel(graph, checkpoint, "Saves and restores thread state", "SQLite checkpointer")
-  Rel(sqlOps, psa, "Reads structured facts", "Parameterized SQL")
-  Rel(semantic, semanticIndex, "Reads and updates cached vectors", "SQLite")
-  Rel(semantic, psa, "Verifies facts and joins candidate entities", "SQLite")
-  Rel(booking, psa, "Writes confirmed booking and receipt", "BEGIN IMMEDIATE transaction")
-  Rel(modelSteps, foundry, "Calls chat model", "HTTPS")
-  Rel(semantic, foundry, "Requests embeddings", "HTTPS")
+  Rel(web, routes, "HTTP JSON")
+  Rel(routes, graph, "Invoke / resume")
+  Rel(graph, modelSteps, "Reasoning")
+  Rel(graph, sqlOps, "Factual query")
+  Rel(graph, semantic, "Semantic query")
+  Rel(graph, booking, "Confirmed action")
+  Rel(graph, data, "Checkpoint state")
+  Rel(sqlOps, data, "Bound SQL")
+  Rel(semantic, data, "Search / verify facts")
+  Rel(booking, data, "Confirmed insert")
+  Rel(modelSteps, foundry, "Chat model", "HTTPS")
+  Rel(semantic, foundry, "Embeddings", "HTTPS")
+  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
 ```
 
 ## Production boundary

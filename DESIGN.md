@@ -1,23 +1,25 @@
 # Design
 
-## Graph and model signatures
+## Graph and model steps
 
-The LangGraph routes an interpreted request to a factual query, semantic retrieval, booking proposal, clarification or out-of-scope response. Conditional edges validate required slots before running a factual query or booking proposal. A successful proposal reaches a LangGraph `interrupt`; the confirmation endpoint resumes that checkpoint with the action ID and decision. A second conditional edge routes only a matching approve/reject decision to the write node. `InterpretRequest` classifies intent and extracts parameters. `PlanSemanticSearch` decomposes semantic concepts. `EmbedTexts` calls the configured embedding deployment. `AssessEvidence` selects candidates from supplied excerpts and verified facts. Every model call is encapsulated in a DSPy signature/module and all outputs are validated before use.
+The LangGraph starts by interpreting the latest message and compact prior user context. Conditional edges route it to one of six fixed factual SQL operations, semantic retrieval, a booking proposal, clarification, or an out-of-scope response. Before factual queries and booking proposals, conditional edges check that required slots are present. SQL statements, table names and joins are defined in code; user/model values are passed as parameters.
 
-## State and retrieval
+Every model call is a DSPy module with an explicit signature: `InterpretRequest` classifies intent and extracts slots; `PlanSemanticSearch` derives concepts and structured filters; `EmbedTexts` calls the configured embedding deployment; and `AssessEvidence` ranks candidates using supplied excerpts and verified facts. Pydantic validates model output before routing or rendering. The model cannot introduce arbitrary SQL or unsupported operations.
 
-LangGraph checkpoints live in `data/runtime/checkpoints.sqlite`, keyed by thread ID. The operational PSA copy and idempotency receipts live in `data/runtime/psa.sqlite`. Structured questions use fixed parameterized SQL operations. Bios, engagement summaries and risk descriptions are indexed separately by source ID and embedding version, then joined back to verified SQLite facts. Avatar blobs are ignored.
+## State and data
 
-## Token budget and model output validation
+LangGraph checkpoints are stored in `data/runtime/checkpoints.sqlite`, keyed by thread ID. This lets the API resume an interrupted booking confirmation after a process restart. The working PSA database is `data/runtime/psa.sqlite`, copied from the supplied `data/input/source.sqlite` on first start. A unique auxiliary receipt table makes booking decisions idempotent. The supplied rows are otherwise treated as immutable.
 
-Only the latest prior user utterance (up to 1,200 characters) is sent as follow-up context; prior tables and SQL stay in the thread history but are not repeated to the model. Semantic retrieval uses embeddings for broad local ranking, then sends at most 12 candidates to the assessor. Candidate fields are flattened to a uniform primitive record. Runtime compares TOON and compact JSON with the `gpt-4.1-mini` tokenizer and sends whichever is smaller; TOON is not used for API payloads or model output. DSPy model calls have a 700-token output cap and payload-only token/latency estimates are logged without text. JSON objects are parsed and validated with Pydantic; unknown operations and candidate IDs are rejected. The TOON package is pinned to the official Python implementation version used by this take-home.
+Structured questions run parameterized SQLite queries and return their SQL and bound parameters with the results. Semantic retrieval indexes only `people.bio`, `engagements.summary` and `risks.description`; cached embeddings live in `data/index/semantic.sqlite` and are keyed by text hash and deployment. The resulting candidates are joined to SQLite facts before the answer is composed. Avatar blobs are ignored.
 
-## Safe write
+## Booking safety
 
-The graph stores a booking proposal and waits before any write. Confirmation is associated with its thread and action ID. A transaction inserts the soft booking and a unique application receipt together. A retry returns the prior booking ID. Rejection creates no booking. The original database is retained as the seed for the operational copy.
+A booking proposal is checkpointed before the graph interrupts. The API resumes it only with an explicit approve/reject decision matching the original thread and action ID. Approval writes one soft booking and its unique receipt in the same transaction; retry returns the existing booking ID. Rejection writes no booking. The React client renders the pending action from API state, not browser-only state.
 
-## Assumptions and limitations
+## Assumptions and failure modes
 
-`REFERENCE_DATE` defaults to 2026-04-01 UTC. The official availability question uses the supplied 520-hour capacity. Other periods assume eight hours per weekday without holidays. Booking overlap follows the supplied reference SQL. Dates use UTC and query windows are start-inclusive/end-exclusive. The semantic implementation depends on valid Azure credentials and deployments. Local deterministic SQL checks can run without Azure.
+The reference date defaults to `2026-04-01T00:00:00Z`. Availability follows the supplied gold query's booking-overlap rule and 520-hour capacity for March–May 2026; other periods assume eight hours per weekday and no holidays. Dates are UTC and query windows are start-inclusive/end-exclusive. Missing or ambiguous slots should produce clarification, and unsupported requests should be declined. The 20 evaluation scenarios are focused on the assignment, so they do not prove correctness for arbitrary phrasing.
 
-Known production changes include distributed concurrency control, authentication and authorization, migration management, observability, rate limiting, a managed database, and a broader evaluation set. AI coding assistants were used to implement and review this take-home.
+## Production changes
+
+For production, add authentication/authorization, distributed concurrency control, managed database and migration strategy, operational monitoring, rate limits and a broader evaluation corpus. MLflow, a DSPy optimizer, streaming and Docker were not needed for the take-home. AI coding assistants were used to implement and review the solution.

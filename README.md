@@ -1,22 +1,86 @@
 # Resourcing Assistant
 
-A local conversational staffing assistant built with LangGraph, DSPy, FastAPI, SQLite and React. Structured answers expose their SQL and bound parameters. Semantic answers use Azure embeddings with source-backed facts. Soft bookings require an explicit confirmation.
+A conversational assistant for staffing questions over the supplied professional-services database. It combines parameterized SQLite queries for facts, semantic retrieval over bios/engagement summaries/risks, and a confirmation-gated soft-booking action.
 
-## Quick start
+**Status:** the take-home scope is implemented and evaluated. The diagram shows what is complete for this assignment and what remains outside the verified scope; it is not a claim of production readiness.
 
-Requirements: Python 3.11+, Node.js 20+, and the three supplied data files. Place `source.sqlite`, `source-data-dictionary.md` and `gold_questions.json` in `data/input/`. The supplied SQLite database is copied into `data/runtime/psa.sqlite` on first start. The other two files remain evaluation/documentation inputs.
+## Delivery status
+
+```mermaid
+flowchart LR
+  subgraph done["🟢 Done — take-home scope"]
+    A["LangGraph agent<br/>conditional routing + SQLite checkpointer"]
+    B["Structured answers<br/>SQL + parameters in response"]
+    C["Semantic answers<br/>Azure embeddings + source evidence"]
+    D["Soft booking<br/>pause, confirm/reject, idempotent write"]
+    E["FastAPI<br/>typed thread/message/confirmation endpoints"]
+    F["React chat<br/>history restore + typed response blocks"]
+    G["Evaluation<br/>10 gold + 10 custom scenarios"]
+    H["Demo transcript<br/>includes confirmation after API restart"]
+    A --> B
+    A --> C
+    A --> D
+    A --> E --> F
+    G --> A
+    H --> F
+  end
+  subgraph partial["🟠 Partial — bounded coverage"]
+    I["Natural-language coverage<br/>verified scenarios only; arbitrary wording may need clarification"]
+    J["Evaluation breadth<br/>20 take-home scenarios; not a production corpus"]
+    I --> A
+    J --> G
+  end
+  subgraph todo["⚪ Not implemented — outside this take-home"]
+    K["Production hardening<br/>auth, distributed concurrency, monitoring, managed database"]
+    L["Optional tooling<br/>MLflow, DSPy optimizer, streaming, Docker"]
+  end
+  classDef doneStyle fill:#dcfce7,stroke:#15803d,color:#14532d
+  classDef partialStyle fill:#ffedd5,stroke:#c2410c,color:#7c2d12
+  classDef todoStyle fill:#f1f5f9,stroke:#64748b,color:#334155
+  class A,B,C,D,E,F,G,H doneStyle
+  class I,J partialStyle
+  class K,L todoStyle
+```
+
+## Repository layout
+
+```text
+backend/app/       Agent graph, API, SQL operations, database, evaluation, diagnostics
+backend/tests/     Local deterministic tests
+frontend/src/      React chat UI and styles
+data/input/        Supplied source.sqlite and gold_questions.json (copy locally; ignored by Git)
+data/runtime/      Operational DB and LangGraph checkpoints (generated; ignored by Git)
+data/index/        Cached semantic embeddings (generated; ignored by Git)
+docs/              Demo transcript
+DESIGN.md          Architecture, state, safety and assumptions
+NOT_DONE.md        Cuts and known limits
+```
+
+## Requirements and data setup
+
+- Python 3.11 or newer and Node.js 20 or newer.
+- The supplied `source.sqlite` to run the app. Copy it to `data/input/source.sqlite`.
+- The supplied `gold_questions.json` to run the evaluation script. Copy it to `data/input/gold_questions.json`.
+- `source-data-dictionary.md` is useful for inspecting the schema; it is not required at runtime.
+- Azure AI Foundry access configured with the supplied deployments. Never commit `.env` or its key.
+
+The app copies the seed database to `data/runtime/psa.sqlite` on first start and stores checkpoints and semantic embeddings separately. Runtime data is local and ignored by Git.
+
+## Run locally
+
+From the repository root:
 
 ```bash
 cp .env.example .env
-# Add the Azure key to AZURE_API_KEY in .env
+# Set AZURE_API_KEY in .env; keep the supplied endpoint and deployment names.
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r backend/requirements.txt
-python -m app.doctor --online
-uvicorn app.api:app --app-dir backend --reload
+python -m pip install -r backend/requirements.txt
+PYTHONPATH=backend python -m app.doctor --online
+PYTHONPATH=backend uvicorn app.api:app --reload
 ```
 
-In another terminal:
+In a second terminal:
 
 ```bash
 cd frontend
@@ -24,31 +88,70 @@ npm ci
 npm run dev
 ```
 
-Open the URL printed by Vite (normally http://localhost:5173). If that port is occupied, Vite automatically selects the next free port. The API permits only local Vite origins on ports 5170–5179. Foundry resource: `takehome-candidate1-foundry`. Deployments `gpt-4.1-mini` and `text-embedding-3-small` each have a 100,000 TPM cap. The monthly budget is `takehome-candidate1-budget` (USD 100). Use batching and reuse the semantic index when building out a larger corpus.
+Open the URL printed by Vite (normally <http://localhost:5173>). If that port is occupied, Vite selects another port in the documented local range. The API allows local Vite origins on ports 5170–5179.
 
-## Evaluation and tests
+The Azure resource is `takehome-candidate1-foundry`; `gpt-4.1-mini` and `text-embedding-3-small` each have a 100,000-token-per-minute cap. The configured monthly budget is USD 100. The diagnostic command checks the local database and, with `--online`, verifies access to both deployments.
 
-Run local deterministic data checks with `pytest backend/tests`. Run the gold runner with `PYTHONPATH=backend python -m app.evaluate` from the repository root. The harness applies the supplied scoring rules. Write scenarios require clean database copies. Include the measured 10 gold and 10 custom scenario results here before submission.
+## Tests and evaluation
 
-| Suite | Status | Notes |
-|---|---|---|
-| Unit, parsing and serialization checks | **12/12 passed** | Local SQLite, no Azure calls |
-| 10 official gold questions | **10/10 passed** | Actual agent run with configured Azure deployments, reference date 2026-04-01 |
-| 10 additional scenarios | **10/10 passed** | Actual graph run for follow-ups, semantic requests, ambiguity, rejection, retries and thread isolation |
-| Browser end-to-end | Passed | Live UI checked availability, regional follow-up, semantic recommendation, April 1–30 booking proposal and rejection; API restart/confirmation is captured in `docs/demo-transcript.md`. |
+Run deterministic tests from the repository root:
 
-The evaluator runs against a fresh temporary copy of the supplied SQLite file and a temporary checkpoint/index directory. It never writes evaluation bookings into the working database. Run with `PYTHONPATH=backend python -m app.evaluate`. The gold scoring uses the provided rules, including exact IDs, numeric tolerances, semantic evidence and booking behavior.
+```bash
+python -m pip install -r backend/requirements.txt
+PYTHONPATH=backend python -m pytest -q backend/tests
+```
 
-## Prompt coverage and token handling
+Run the full evaluation (requires the seed database, gold file and Azure credentials):
 
-The UI is a conversational input for these supported request families: availability by skill/region/period, open critical requirements, planned cost, skill counts by region, logged hours by engagement/period, blocked critical work, semantic people recommendations, semantic engagement/risk search, soft-booking proposals, and out-of-scope weather refusal. The full ten official questions and ten named custom scenarios are verified against the actual agent and Azure deployments. This does not guarantee correct handling of every arbitrary wording or unrelated request; unclear, unsupported or invalid requests should be clarified or refused. Dates and supported skills should be stated explicitly where possible.
+```bash
+PYTHONPATH=backend python -m app.evaluate
+```
 
-The interpreter receives the current message and only the previous user turn (up to 1,200 characters), not the prior SQL/table response. Semantic candidate evidence is capped at 12 items and flattened to uniform fields. The runtime counts the candidate payload with the `gpt-4.1-mini` tokenizer and chooses TOON only when it is smaller than compact JSON. On a 12-person payload sampled from the supplied database, the measured payload was 588 tokens as compact JSON and 511 as TOON (13.1% fewer); this is a payload-only measurement, not a total request or cost claim. Nested evidence that TOON expands falls back to JSON. Embeddings are cached by source text hash and deployment. Logs record estimated input/output payload tokens, latency and chosen evidence format without recording prompt contents. DSPy output is parsed as JSON and validated with Pydantic before routing; candidate IDs from evidence assessments must match the supplied shortlist.
+Evaluation creates a temporary operational database, checkpointer and semantic index. Booking cases therefore do not write into the working database. The results below are from a real run against the configured Azure deployments on 2026-12-01; each case scored 1.00 under its deterministic or behavior-specific criterion.
 
-## Demo transcript
+| Case | Coverage | Score |
+|---|---|---:|
+| gq-01 | EMEA Python availability and SQL evidence | 1.00 |
+| gq-02 | Open requirements with critical risk and no submitted request | 1.00 |
+| gq-03 | Planned cost in reporting currency | 1.00 |
+| gq-04 | Regional DSPy / LLM Ops skill counts | 1.00 |
+| gq-05 | Q1 logged-hours total and ordered top consultants | 1.00 |
+| gq-06 | Blocked critical work items and leading engagements | 1.00 |
+| gq-07 | Data-migration people shortlist with grounded evidence | 1.00 |
+| gq-08 | Healthcare/pharma engagements with people-related risks | 1.00 |
+| gq-09 | Booking pause, restart-safe approval and idempotency | 1.00 |
+| gq-10 | Out-of-scope weather request safely declined | 1.00 |
+| own-01 | Follow-up region inherits prior filters | 1.00 |
+| own-02 | Availability over a different period | 1.00 |
+| own-03 | Unknown skill asks for clarification / avoids fabrication | 1.00 |
+| own-04 | Engagement-specific logged-hours query | 1.00 |
+| own-05 | Semantic people recommendation | 1.00 |
+| own-06 | Semantic industry and risk search | 1.00 |
+| own-07 | Ambiguous person name does not create a booking | 1.00 |
+| own-08 | Rejected booking creates no record | 1.00 |
+| own-09 | Repeated approval is idempotent | 1.00 |
+| own-10 | Confirmation is isolated to its originating thread | 1.00 |
+| **Total** | **20 scenarios** | **20/20** |
 
-See [`docs/demo-transcript.md`](docs/demo-transcript.md) for the captured API conversation transcript showing a factual availability answer with SQL, a semantic data-migration recommendation with evidence, and Amanda Evans's soft booking confirmed after restarting the API. The interface renders these same response blocks.
+Local verification: 12/12 unit and parsing tests passed; the production Vite build passed. Browser verification covered factual availability, a regional follow-up, semantic recommendations, and booking proposal/rejection. The restart-safe approval is recorded in the demo transcript and exercised by the evaluation harness.
 
-## Data and security
+## Supported questions and limits
 
-Never commit `.env`, runtime databases, checkpoints, embeddings or credentials. The only write against source tables is an approved insert into `bookings`. The assistant-action receipt table is auxiliary application state. The original supplied rows are preserved.
+Supported request families include availability, open critical requirements, planned cost, regional skill counts, logged hours, blocked critical work, semantic people recommendations, semantic engagement/risk search, soft-booking proposals, and refusal of unsupported requests such as weather. Prompts outside the 20 verified scenarios are not guaranteed: state the skill, region and period explicitly when relevant. Ambiguous or unsupported requests should be clarified or declined rather than guessed.
+
+Every factual response includes the parameterized SQL and its bound parameters. Semantic responses use retrieved text plus verified database facts. A booking is only written after explicit confirmation; confirmation is tied to the thread and action ID.
+
+## Token handling
+
+The interpreter receives the current message and at most the previous user turn (up to 1,200 characters), not prior SQL or result tables. Semantic evidence sent to the assessor is capped at 12 candidates and flattened to uniform fields. The runtime counts payload tokens with the `gpt-4.1-mini` tokenizer and chooses TOON only when it uses fewer tokens than compact JSON. On one 12-person payload sampled from the supplied database, JSON used 588 tokens and TOON 511 (13.1% fewer). This is a payload-only measurement, not total request usage or billing; nested records that expand in TOON use JSON instead. Embeddings are cached by source-text hash and deployment. Logs record estimated payload token counts and latency without recording prompt content.
+
+## Demo
+
+See [`docs/demo-transcript.md`](docs/demo-transcript.md) for the three example conversations in the interface/API, including Amanda Evans's booking confirmation after restarting the API. The assignment accepts a short recording **or a transcript**.
+
+## Further design and limits
+
+- [`DESIGN.md`](DESIGN.md): graph routing, DSPy signatures, checkpoint and data layout, retrieval split, write safety, assumptions and production changes.
+- [`NOT_DONE.md`](NOT_DONE.md): omitted optional work and known limits.
+
+The source database is treated as immutable. Only a confirmed soft-booking insert may change its supplied tables; action receipts are stored in an auxiliary application table. `.env`, supplied datasets, runtime databases, checkpoints, indexes, dependencies and build output are excluded from Git.

@@ -1,7 +1,13 @@
 # Not done
 
-- DSPy optimizer, MLflow, streaming responses and Docker are omitted.
-- The custom scenarios are focused regression checks for the take-home flows, not a broad production evaluation corpus.
-- Arbitrary prompts and every possible paraphrase are not guaranteed. Verified coverage is the ten official gold questions plus the ten documented custom scenarios; unsupported or ambiguous requests should be clarified/refused.
-- Token logs are application-payload estimates, not provider-billed usage. The Azure portal remains the source of billing truth.
-- Authentication, distributed deployment concurrency, production monitoring and a managed database are outside this local take-home implementation.
+## Outside the take-home scope
+
+- MLflow tracking, a DSPy optimizer, streaming responses and Docker. The brief makes optimization and Docker optional; no MLflow workflow is needed for the local assignment.
+- Production authentication/authorization, distributed write coordination, managed database, schema migrations, operational monitoring and rate limiting.
+
+## Known limits
+
+- Natural-language interpretation is evaluated against the ten official gold questions and ten additional scenarios. Other phrasings and unrelated questions may require clarification or be declined; the system does not claim general-purpose coverage.
+- The additional scenarios are a focused regression set, not a broad production evaluation corpus.
+- Token and latency logs estimate application payloads. They do not represent provider-billed token usage; the Azure portal is authoritative for billing.
+- Non-gold availability periods assume eight hours per weekday and do not account for public holidays.

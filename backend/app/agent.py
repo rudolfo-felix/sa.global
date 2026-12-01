@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Annotated, TypedDict
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import interrupt, Command
 from openai import AzureOpenAI
 import dspy
 from . import config
@@ -52,6 +53,7 @@ class ConversationState(TypedDict, total=False):
     blocks: list[dict]
     pending_action: dict | None
     decision: dict
+    action_result: dict
 
 def _model():
     if not config.AZURE_API_KEY:
@@ -161,7 +163,59 @@ def _prepare_booking(state: ConversationState) -> dict:
     return {"pending_action":action,"blocks":[{"type":"confirmation","action_id":action["action_id"],"title":"Create soft booking","fields":{k:action[k] for k in ["person","engagement","start","display_end","hours"]}}]}
 
 def _route(state: ConversationState) -> str:
-    return {"factual":"facts","semantic":"semantic","booking":"booking","out_of_scope":"unsupported"}.get(state.get("intent"),"respond")
+    if state.get("intent")=="factual":
+        return "facts" if _valid_factual(state) else "clarify"
+    if state.get("intent")=="semantic": return "semantic"
+    if state.get("intent")=="booking": return "booking" if _valid_booking(state) else "clarify"
+    if state.get("intent")=="out_of_scope": return "unsupported"
+    return "clarify"
+
+def _valid_factual(state: ConversationState) -> bool:
+    operation=state.get("operation")
+    required={"availability":{"region","skill","start","end"},"open_requirements":set(),"planned_cost":set(),"skill_counts":{"skill"},"logged_hours":{"engagement","start","end"},"blocked_critical_items":set()}
+    return operation in required and required[operation].issubset(state.get("params",{}))
+
+def _valid_booking(state: ConversationState) -> bool:
+    params=state.get("params",{})
+    return all(k in params for k in ("person","engagement","start","end","display_end","hours")) and float(params.get("hours",0))>0
+
+def _after_booking(state: ConversationState) -> str:
+    return "wait_confirmation" if state.get("pending_action") else "clarify"
+
+def _wait_confirmation(state: ConversationState) -> dict:
+    resumed=interrupt({"action_id":state["pending_action"]["action_id"],"fields":state["pending_action"]})
+    return {"decision":resumed}
+
+def _decision_route(state: ConversationState) -> str:
+    decision=state.get("decision",{})
+    if isinstance(decision,dict) and decision.get("decision") in ("approve","reject") and decision.get("action_id")==state.get("pending_action",{}).get("action_id"):
+        return decision["decision"]
+    return "invalid_decision"
+
+def _apply_decision(state: ConversationState, config: dict) -> dict:
+    decision=state["decision"]["decision"]
+    thread_id=config["configurable"]["thread_id"]
+    result=confirm_action(thread_id,state["decision"]["action_id"],decision)
+    return {"action_result":result,"pending_action":None,"blocks":[{"type":"text","text":f"Booking {result['status']}."}]}
+
+def resume_confirmation(graph, thread_id: str, action_id: str, decision: str) -> dict:
+    cfg={"configurable":{"thread_id":thread_id}}
+    state=graph.get_state(cfg).values
+    pending=state.get("pending_action")
+    if not pending:
+        return confirm_action(thread_id,action_id,decision)
+    if pending.get("action_id")!=action_id: raise LookupError("No pending action for this thread")
+    graph.update_state(cfg,{"thread_id":thread_id,"pending_action":{**pending,"thread_id":thread_id}})
+    result=graph.invoke(Command(resume={"action_id":action_id,"decision":decision}),cfg)
+    return result.get("action_result",{})
+
+def _invalid_decision(state: ConversationState) -> dict:
+    return {"blocks":[{"type":"text","text":"The confirmation could not be applied. The proposal remains pending."}]}
+
+def _clarify(state: ConversationState) -> dict:
+    existing=state.get("blocks",[])
+    if existing: return {}
+    return {"blocks":[{"type":"text","text":"Some required details are missing or invalid. Please clarify the request."}]}
 
 def _respond(state: ConversationState) -> dict:
     if state.get("blocks"): return {}
@@ -169,9 +223,12 @@ def _respond(state: ConversationState) -> dict:
 
 def build_graph(checkpointer):
     graph=StateGraph(ConversationState)
-    graph.add_node("interpret",_interpret); graph.add_node("facts",_facts); graph.add_node("semantic",_semantic); graph.add_node("booking",_prepare_booking); graph.add_node("unsupported",_respond); graph.add_node("respond",_respond)
-    graph.add_edge(START,"interpret"); graph.add_conditional_edges("interpret",_route,{"facts":"facts","semantic":"semantic","booking":"booking","unsupported":"unsupported","respond":"respond"})
-    for node in ["facts","semantic","booking","unsupported","respond"]: graph.add_edge(node,END)
+    graph.add_node("interpret",_interpret); graph.add_node("facts",_facts); graph.add_node("semantic",_semantic); graph.add_node("booking",_prepare_booking); graph.add_node("wait_confirmation",_wait_confirmation); graph.add_node("approve",_apply_decision); graph.add_node("reject",_apply_decision); graph.add_node("invalid_decision",_invalid_decision); graph.add_node("clarify",_clarify); graph.add_node("unsupported",_respond)
+    graph.add_edge(START,"interpret")
+    graph.add_conditional_edges("interpret",_route,{"facts":"facts","semantic":"semantic","booking":"booking","unsupported":"unsupported","clarify":"clarify"})
+    graph.add_conditional_edges("booking",_after_booking,{"wait_confirmation":"wait_confirmation","clarify":"clarify"})
+    graph.add_conditional_edges("wait_confirmation",_decision_route,{"approve":"approve","reject":"reject","invalid_decision":"invalid_decision"})
+    for node in ["facts","semantic","approve","reject","invalid_decision","clarify","unsupported"]: graph.add_edge(node,END)
     return graph.compile(checkpointer=checkpointer)
 
 def make_graph():
@@ -200,9 +257,6 @@ def confirm_action(thread_id: str, action_id: str, decision: str) -> dict:
             booking_id=cursor.lastrowid; result={"decision":decision,"action_id":action_id,"status":"confirmed","booking_id":booking_id}
         db.execute("INSERT INTO assistant_action_receipts VALUES(?,?,?,?,?,?)",(action_id,thread_id,decision,booking_id,json.dumps(result),int(datetime.now(timezone.utc).timestamp())))
         db.execute("COMMIT")
-        # Update the durable conversation checkpoint after the idempotent receipt is committed.
-        graph=make_graph(); cfg={"configurable":{"thread_id":thread_id}}
-        graph.update_state(cfg,{"pending_action":None,"messages":[{"role":"assistant","blocks":[{"type":"text","text":f"Booking {result['status']}."}]}]})
         return result
     except Exception:
         db.execute("ROLLBACK"); raise

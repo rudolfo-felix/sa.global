@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from . import config
 from .db import operational_db
-from .agent import make_graph, confirm_action
+from .agent import make_graph, resume_confirmation
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -45,9 +45,7 @@ def send_message(thread_id: str, request: MessageRequest):
 def confirm(thread_id: str, request: ConfirmRequest):
     if request.decision not in ("approve","reject"): raise HTTPException(422,"decision must be approve or reject")
     try:
-        result=confirm_action(thread_id,request.action_id,request.decision)
-        cfg={"configurable":{"thread_id":thread_id}}
-        app.state.graph.update_state(cfg,{"pending_action":None,"messages":[{"role":"assistant","blocks":[{"type":"text","text":f"Booking {result['status']}."}]}]})
+        result=resume_confirmation(app.state.graph,thread_id,request.action_id,request.decision)
         return {"thread_id":thread_id,"result":result}
     except LookupError as exc: raise HTTPException(409,str(exc))
     except ValueError as exc: raise HTTPException(409,str(exc))

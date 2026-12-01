@@ -2,7 +2,7 @@
 
 ## Graph and model signatures
 
-The LangGraph routes an interpreted request to a factual query, semantic retrieval, booking proposal, clarification or out-of-scope response. `InterpretRequest` classifies intent and extracts parameters. `PlanSemanticSearch` decomposes semantic concepts. `EmbedTexts` calls the configured embedding deployment. `AssessEvidence` selects candidates from supplied excerpts and verified facts. Every model call is encapsulated in a DSPy signature/module and all outputs are validated before use.
+The LangGraph routes an interpreted request to a factual query, semantic retrieval, booking proposal, clarification or out-of-scope response. Conditional edges validate required slots before running a factual query or booking proposal. A successful proposal reaches a LangGraph `interrupt`; the confirmation endpoint resumes that checkpoint with the action ID and decision. A second conditional edge routes only a matching approve/reject decision to the write node. `InterpretRequest` classifies intent and extracts parameters. `PlanSemanticSearch` decomposes semantic concepts. `EmbedTexts` calls the configured embedding deployment. `AssessEvidence` selects candidates from supplied excerpts and verified facts. Every model call is encapsulated in a DSPy signature/module and all outputs are validated before use.
 
 ## State and retrieval
 

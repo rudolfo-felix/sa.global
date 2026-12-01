@@ -7,39 +7,50 @@ A conversational assistant for staffing questions over the supplied professional
 ## Delivery status
 
 ```mermaid
-flowchart LR
-  subgraph done["🟢 Done — take-home scope"]
-    A["LangGraph agent<br/>conditional routing + SQLite checkpointer"]
-    B["Structured answers<br/>SQL + parameters in response"]
-    C["Semantic answers<br/>Azure embeddings + source evidence"]
-    D["Soft booking<br/>pause, confirm/reject, idempotent write"]
-    E["FastAPI<br/>typed thread/message/confirmation endpoints"]
-    F["React chat<br/>history restore + typed response blocks"]
-    G["Evaluation<br/>10 gold + 10 custom scenarios"]
-    H["Demo transcript<br/>includes confirmation after API restart"]
-    A --> B
-    A --> C
-    A --> D
-    A --> E --> F
-    G --> A
-    H --> F
-  end
-  subgraph partial["🟠 Partial — bounded coverage"]
-    I["Natural-language coverage<br/>verified scenarios only; arbitrary wording may need clarification"]
-    J["Evaluation breadth<br/>20 take-home scenarios; not a production corpus"]
-    I --> A
-    J --> G
-  end
-  subgraph todo["⚪ Not implemented — outside this take-home"]
-    K["Production hardening<br/>auth, distributed concurrency, monitoring, managed database"]
-    L["Optional tooling<br/>MLflow, DSPy optimizer, streaming, Docker"]
-  end
+flowchart TD
+  U["1 · Manager asks a question"] --> UI["2 · React chat sends message"]
+  UI --> API["3 · FastAPI validates request and loads thread"]
+  API --> GRAPH["4 · LangGraph loads/saves state with SQLite checkpointer"]
+  GRAPH --> INT["5 · DSPy interprets request; Pydantic validates output"]
+  INT --> ROUTE{"6 · Conditional routing"}
+
+  ROUTE -->|Factual| SQL["Fixed parameterized SQLite query"]
+  SQL --> FACT["Rows, summary, SQL and bound parameters"]
+  ROUTE -->|Semantic| RETRIEVE["Azure-embedding search over bios, engagement summaries and risk descriptions"]
+  RETRIEVE --> VERIFY["Join candidates to SQLite facts; ground evidence"]
+  VERIFY --> SEM["Ranked shortlist with source-backed reasons"]
+  ROUTE -->|Booking| VALIDATE["Resolve person/engagement and validate dates/hours"]
+  VALIDATE --> PROPOSE["Checkpoint proposal; interrupt before writing"]
+  ROUTE -->|Ambiguous / unsupported| CLARIFY["Ask for clarification or decline safely"]
+
+  FACT --> BLOCKS["7 · API saves typed blocks in thread history"]
+  SEM --> BLOCKS
+  CLARIFY --> BLOCKS
+  BLOCKS --> RENDER["8 · React renders text, table and SQL"]
+
+  PROPOSE --> CARD["API returns confirmation card"]
+  CARD --> USERDECISION["Manager chooses Confirm or Reject"]
+  USERDECISION --> CONFIRMAPI["React calls confirmation endpoint"]
+  CONFIRMAPI --> RESUME["9 · API resumes saved graph checkpoint"]
+  RESUME --> DECISION{"Decision valid for this thread/action?"}
+  DECISION -->|Confirm| WRITE["Insert one soft booking + receipt in one transaction"]
+  DECISION -->|Reject| NO_WRITE["Record rejection; do not insert a booking"]
+  WRITE --> RESULT["Save terminal result in thread history"]
+  NO_WRITE --> RESULT
+  RESULT --> RENDER
+
+  EVAL["Evaluation: 10 gold + 10 custom scenarios passed"] -. checks .-> INT
+  DEMO["Demo transcript includes confirmation after API restart"] -. documents .-> CARD
+
+  PARTIAL["🟠 Partial: 20 scenarios verify take-home flows; arbitrary wording and production-scale evaluation are not guaranteed"] -. scope .-> INT
+  TODO["⚪ Not done for production: C4 architecture diagrams, authentication, distributed write coordination, managed infrastructure and monitoring; optional MLflow / optimizer / streaming / Docker omitted"]
+
   classDef doneStyle fill:#dcfce7,stroke:#15803d,color:#14532d
   classDef partialStyle fill:#ffedd5,stroke:#c2410c,color:#7c2d12
   classDef todoStyle fill:#f1f5f9,stroke:#64748b,color:#334155
-  class A,B,C,D,E,F,G,H doneStyle
-  class I,J partialStyle
-  class K,L todoStyle
+  class U,UI,API,GRAPH,INT,ROUTE,SQL,FACT,RETRIEVE,VERIFY,SEM,VALIDATE,PROPOSE,CLARIFY,BLOCKS,RENDER,CARD,USERDECISION,CONFIRMAPI,RESUME,DECISION,WRITE,NO_WRITE,RESULT,EVAL,DEMO doneStyle
+  class PARTIAL partialStyle
+  class TODO todoStyle
 ```
 
 ## Repository layout

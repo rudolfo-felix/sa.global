@@ -16,7 +16,7 @@ C4Context
 
   Rel(manager, assistant, "Uses chat")
   Rel(assistant, foundry, "Calls models")
-  UpdateLayoutConfig($c4ShapeInRow="1", $c4BoundaryInRow="1")
+  UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
 ```
 
 ## Level 2 · Containers
@@ -80,7 +80,7 @@ C4Component
   Rel(booking, data, "Confirmed insert")
   Rel(modelSteps, foundry, "Chat model", "HTTPS")
   Rel(semantic, foundry, "Embeddings", "HTTPS")
-  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
+  UpdateLayoutConfig($c4ShapeInRow="1", $c4BoundaryInRow="1")
 ```
 
 ## Production boundary

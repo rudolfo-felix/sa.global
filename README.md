@@ -4,51 +4,52 @@ A conversational assistant for staffing questions over the supplied professional
 
 **Status:** the take-home scope is implemented and evaluated. The diagram shows what is complete for this assignment and what remains outside the verified scope; it is not a claim of production readiness.
 
-## Delivery status
+## Application flow and delivery status
+
+The diagram below is an **application workflow / data-flow diagram**, not a C4 level. It follows one request through the UI, API, graph routing, data retrieval or booking decision, and back to the user. The C4 context, container and component views are in [`docs/architecture.md`](docs/architecture.md).
+
+Green marks work completed for the take-home, orange marks bounded/partial coverage, and grey marks production work outside this assignment. The main path reads top to bottom; scope notes branch from the final response.
 
 ```mermaid
 flowchart TD
-  U["1 · Manager asks a question"] --> UI["2 · React chat sends message"]
-  UI --> API["3 · FastAPI validates request and loads thread"]
-  API --> GRAPH["4 · LangGraph loads/saves state with SQLite checkpointer"]
-  GRAPH --> INT["5 · DSPy interprets request; Pydantic validates output"]
-  INT --> ROUTE{"6 · Conditional routing"}
+  U["Manager asks in chat"] --> UI["React UI sends message"]
+  UI --> API["FastAPI validates request and loads thread"]
+  API --> GRAPH["LangGraph loads state from SQLite checkpointer"]
+  GRAPH --> INT["DSPy interprets; Pydantic validates slots"]
+  INT --> ROUTE{"Conditional route"}
 
-  ROUTE -->|Factual| SQL["Fixed parameterized SQLite query"]
-  SQL --> FACT["Rows, summary, SQL and bound parameters"]
-  ROUTE -->|Semantic| RETRIEVE["Azure-embedding search over bios, engagement summaries and risk descriptions"]
-  RETRIEVE --> VERIFY["Join candidates to SQLite facts; ground evidence"]
-  VERIFY --> SEM["Ranked shortlist with source-backed reasons"]
-  ROUTE -->|Booking| VALIDATE["Resolve person/engagement and validate dates/hours"]
-  VALIDATE --> PROPOSE["Checkpoint proposal; interrupt before writing"]
-  ROUTE -->|Ambiguous / unsupported| CLARIFY["Ask for clarification or decline safely"]
+  ROUTE -->|Factual| SQL["Run fixed, parameterized SQL"]
+  SQL --> FACT["Build answer with rows, SQL and parameters"]
+  ROUTE -->|Semantic| RETRIEVE["Retrieve bios, engagement summaries and risks with Azure embeddings"]
+  RETRIEVE --> VERIFY["Verify candidate facts against SQLite"]
+  VERIFY --> SEM["Build ranked, evidence-backed answer"]
+  ROUTE -->|Booking| VALIDATE["Resolve identities; validate dates and hours"]
+  VALIDATE --> PROPOSE["Save proposal in checkpoint; interrupt before write"]
+  ROUTE -->|Ambiguous / unsupported| CLARIFY["Ask a question or decline safely"]
 
-  FACT --> BLOCKS["7 · API saves typed blocks in thread history"]
-  SEM --> BLOCKS
-  CLARIFY --> BLOCKS
-  BLOCKS --> RENDER["8 · React renders text, table and SQL"]
+  FACT --> SAVE["API saves typed blocks to thread history"]
+  SEM --> SAVE
+  CLARIFY --> SAVE
+  SAVE --> RENDER["React renders text, tables and SQL"]
 
-  PROPOSE --> CARD["API returns confirmation card"]
-  CARD --> USERDECISION["Manager chooses Confirm or Reject"]
-  USERDECISION --> CONFIRMAPI["React calls confirmation endpoint"]
-  CONFIRMAPI --> RESUME["9 · API resumes saved graph checkpoint"]
-  RESUME --> DECISION{"Decision valid for this thread/action?"}
-  DECISION -->|Confirm| WRITE["Insert one soft booking + receipt in one transaction"]
-  DECISION -->|Reject| NO_WRITE["Record rejection; do not insert a booking"]
-  WRITE --> RESULT["Save terminal result in thread history"]
-  NO_WRITE --> RESULT
+  PROPOSE --> CARD["Return confirmation card to React"]
+  CARD --> CHOICE["Manager confirms or rejects"]
+  CHOICE --> CONFIRM["Confirmation endpoint resumes graph checkpoint"]
+  CONFIRM --> VALID["Check thread, action ID and decision"]
+  VALID -->|Confirm| WRITE["Insert one soft booking + receipt in one transaction"]
+  VALID -->|Reject| REJECT["Record rejection; no booking insert"]
+  WRITE --> RESULT["Save terminal result to thread history"]
+  REJECT --> RESULT
   RESULT --> RENDER
 
-  EVAL["Evaluation: 10 gold + 10 custom scenarios passed"] -. checks .-> INT
-  DEMO["Demo transcript includes confirmation after API restart"] -. documents .-> CARD
-
-  PARTIAL["🟠 Partial: 20 scenarios verify take-home flows; arbitrary wording and production-scale evaluation are not guaranteed"] -. scope .-> INT
-  TODO["⚪ Not done for production: C4 architecture diagrams, authentication, distributed write coordination, managed infrastructure and monitoring; optional MLflow / optimizer / streaming / Docker omitted"]
+  RENDER --> DONE["🟢 Done: agent, API, UI, 20-scenario evaluation and restart-safe booking demo"]
+  RENDER -. verified scope .-> PARTIAL["🟠 Partial: arbitrary wording and production-scale evaluation are not covered"]
+  RENDER -. production follow-up .-> TODO["⚪ Not done for production: deployment-specific C4, authentication, distributed coordination, monitoring and managed infrastructure"]
 
   classDef doneStyle fill:#dcfce7,stroke:#15803d,color:#14532d
   classDef partialStyle fill:#ffedd5,stroke:#c2410c,color:#7c2d12
   classDef todoStyle fill:#f1f5f9,stroke:#64748b,color:#334155
-  class U,UI,API,GRAPH,INT,ROUTE,SQL,FACT,RETRIEVE,VERIFY,SEM,VALIDATE,PROPOSE,CLARIFY,BLOCKS,RENDER,CARD,USERDECISION,CONFIRMAPI,RESUME,DECISION,WRITE,NO_WRITE,RESULT,EVAL,DEMO doneStyle
+  class U,UI,API,GRAPH,INT,ROUTE,SQL,FACT,RETRIEVE,VERIFY,SEM,VALIDATE,PROPOSE,CLARIFY,SAVE,RENDER,CARD,CHOICE,CONFIRM,VALID,WRITE,REJECT,RESULT,DONE doneStyle
   class PARTIAL partialStyle
   class TODO todoStyle
 ```
@@ -62,7 +63,7 @@ frontend/src/      React chat UI and styles
 data/input/        Supplied source.sqlite and gold_questions.json (copy locally; ignored by Git)
 data/runtime/      Operational DB and LangGraph checkpoints (generated; ignored by Git)
 data/index/        Cached semantic embeddings (generated; ignored by Git)
-docs/              Demo transcript
+docs/              C4 L1–L3 architecture views and demo transcript
 DESIGN.md          Architecture, state, safety and assumptions
 NOT_DONE.md        Cuts and known limits
 ```
@@ -162,6 +163,7 @@ See [`docs/demo-transcript.md`](docs/demo-transcript.md) for the three example c
 
 ## Further design and limits
 
+- [`docs/architecture.md`](docs/architecture.md): C4 levels 1–3 for the current take-home architecture.
 - [`DESIGN.md`](DESIGN.md): graph routing, DSPy signatures, checkpoint and data layout, retrieval split, write safety, assumptions and production changes.
 - [`NOT_DONE.md`](NOT_DONE.md): omitted optional work and known limits.
 

@@ -4,7 +4,7 @@
 
 - MLflow tracking, a DSPy optimizer, streaming responses and Docker. The brief makes optimization and Docker optional; no MLflow workflow is needed for the local assignment.
 - Production authentication/authorization, distributed write coordination, managed database, schema migrations, operational monitoring and rate limiting.
-- No architecture diagram was created using the C4 Model. For a production architecture, I would add C4 context, container and component diagrams after defining deployment boundaries and operational responsibilities.
+- C4 context, container and component diagrams now describe the take-home implementation in `docs/architecture.md`. A production-specific C4 deployment view and target architecture were not created; they should follow decisions about hosting, identity, networking, recovery and operational ownership.
 
 ## Known limits
 

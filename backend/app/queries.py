@@ -3,7 +3,8 @@ from typing import Any
 from .db import connect, dict_rows
 
 def epoch(day: str) -> int:
-    return int(datetime.combine(date.fromisoformat(day), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    normalized=day[:10]
+    return int(datetime.combine(date.fromisoformat(normalized), datetime.min.time(), tzinfo=timezone.utc).timestamp())
 
 def run_query(operation: str, params: dict[str, Any]) -> dict:
     db = connect()

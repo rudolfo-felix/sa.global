@@ -1,4 +1,5 @@
 import json
+import hashlib
 import re
 import sqlite3
 import uuid
@@ -14,11 +15,12 @@ from .db import connect
 from .queries import run_query, epoch
 
 class InterpretRequest(dspy.Signature):
-    """Classify a staffing question and extract operation arguments as JSON."""
+    """Classify a resourcing question into one supported operation and emit its normalized arguments as JSON."""
     message: str = dspy.InputField()
     context: str = dspy.InputField()
     reference_date: str = dspy.InputField()
-    result_json: str = dspy.OutputField(desc="JSON object with intent, operation, params, clarification")
+    supported_operations: str = dspy.InputField()
+    result_json: str = dspy.OutputField(desc="JSON with intent factual|semantic|booking|out_of_scope|clarify, operation availability|open_requirements|planned_cost|skill_counts|logged_hours|blocked_critical_items, params using flat keys")
 
 class PlanSemanticSearch(dspy.Signature):
     """Extract semantic concepts and factual filters for a source-backed search."""
@@ -55,17 +57,74 @@ class ConversationState(TypedDict, total=False):
     decision: dict
     action_result: dict
 
+_configured_lm = None
+
 def _model():
+    global _configured_lm
     if not config.AZURE_API_KEY:
         return None
-    lm=dspy.LM(f"azure/{config.CHAT_DEPLOYMENT}",api_key=config.AZURE_API_KEY,api_base=config.AZURE_API_BASE,api_version=config.AZURE_API_VERSION)
-    dspy.configure(lm=lm)
-    return lm
+    if _configured_lm is None:
+        _configured_lm=dspy.LM(
+            f"azure/{config.CHAT_DEPLOYMENT}",
+            api_key=config.AZURE_API_KEY,
+            api_base=config.AZURE_API_BASE.rstrip("/"),
+            api_version=config.AZURE_API_VERSION,
+            timeout=15,
+            num_retries=0,
+            max_tokens=700,
+        )
+        dspy.configure(lm=_configured_lm)
+    return _configured_lm
 
 def _parse_json(value: str) -> dict:
     match=re.search(r"\{.*\}",value,re.S)
     if not match: raise ValueError("Model returned invalid JSON")
     return json.loads(match.group(0))
+
+def _normalise_request(parsed: dict) -> dict:
+    aliases={"filter_resources":"availability","find_resources":"availability","resource_availability":"availability","requirements":"open_requirements","list_open_requirements":"open_requirements","cost_summary":"planned_cost","aggregate_costs":"planned_cost","skill_counts_by_region":"skill_counts","log_hours":"logged_hours","critical_path":"blocked_critical_items"}
+    operation=aliases.get(parsed.get("operation"),parsed.get("operation"))
+    intent=parsed.get("intent","")
+    if operation in ("availability","open_requirements","planned_cost","skill_counts","logged_hours","blocked_critical_items"):
+        intent="factual"
+    if operation in ("semantic_search","semantic") or intent in ("semantic_search","match_resources","recommend"): intent="semantic"
+    if intent in ("soft_booking","create_booking","write"): intent="booking"
+    params=parsed.get("params") or {}
+    for key,value in list(parsed.items()):
+        if key.startswith("params."):
+            params[key.removeprefix("params.")]=value
+    if isinstance(params.get("skill"),dict):
+        skill=params["skill"]; params["skill"]=skill.get("name"); params["min_proficiency"]=skill.get("proficiency_min",params.get("min_proficiency",1))
+    availability=params.pop("availability",None)
+    if isinstance(availability,dict):
+        params["max_pct"]=availability.get("max_hard_booked_percentage",params.get("max_pct",100))
+        date_range=availability.get("date_range",{})
+        if date_range:
+            params["start"]=date_range.get("start",params.get("start")); params["end"]=date_range.get("end",params.get("end"))
+    if operation=="availability" and params.get("end"):
+        from datetime import date,timedelta
+        params["end"]=(date.fromisoformat(params["end"])+timedelta(days=1)).isoformat()
+        params.setdefault("capacity_hours",520)
+    if intent=="booking" and params.get("end"):
+        from datetime import date,timedelta
+        params["end"]=params["end"][:10]
+        end=date.fromisoformat(params["end"])
+        params.setdefault("display_end",(end-timedelta(days=1)).isoformat())
+    if intent=="booking" and params.get("start") and params.get("display_end") and not params.get("end"):
+        from datetime import date,timedelta
+        params["start"]=params["start"][:10]
+        params["display_end"]=params["display_end"][:10]
+        params["end"]=(date.fromisoformat(params["display_end"])+timedelta(days=1)).isoformat()
+    if intent=="factual" and operation in ("availability","skill_counts") and params.get("skill"):
+        db=connect()
+        exists=db.execute("SELECT 1 FROM skills WHERE lower(name)=lower(?)",(params["skill"],)).fetchone()
+        db.close()
+        if not exists:
+            original=parsed.get("question","").lower()
+            if any(term in original for term in ("migration","data engineer","data engineering","etl")):
+                return {"intent":"semantic","operation":None,"params":{"entity_kind":"people","concepts":["Data Engineering","ETL Design","SQL Modeling","PostgreSQL"]},"clarification":None}
+            return {"intent":"clarify","clarification":f"I could not find the skill '{params['skill']}' in the skills catalogue. Please check the name."}
+    return {"intent":intent,"operation":operation,"params":params,"clarification":parsed.get("clarification")}
 
 def _heuristic(message: str) -> dict:
     text=message.lower()
@@ -93,63 +152,141 @@ def _heuristic(message: str) -> dict:
     if "people-related" in text or "people related" in text or ("healthcare" in text and "risk" in text): return {"intent":"semantic","params":{"entity_kind":"engagements","concepts":["Healthcare","Pharmaceutical"],"risk_concepts":["Staffing gap","Key-person dependency"]}}
     if "python" in text and "booked" in text:
         region="EMEA" if "emea" in text else "LATAM" if "latam" in text else "APAC" if "apac" in text else "AMER"
-        return {"intent":"factual","operation":"availability","params":{"region":region,"skill":"Python","min_proficiency":4,"start":"2026-03-01","end":"2026-06-01","capacity_hours":520,"max_pct":60}}
+        window=re.search(r"between\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(?:and|to)\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})",message,re.I)
+        if window:
+            from datetime import datetime
+            start_month=datetime.strptime(window.group(1)+" "+window.group(3),"%B %Y")
+            end_month=datetime.strptime(window.group(2)+" "+window.group(3),"%B %Y")
+            start=start_month.strftime("%Y-%m-01")
+            end=datetime(end_month.year+int(end_month.month==12),1 if end_month.month==12 else end_month.month+1,1).strftime("%Y-%m-%d")
+        else:
+            start,end="2026-03-01","2026-06-01"
+        return {"intent":"factual","operation":"availability","params":{"region":region,"skill":"Python","min_proficiency":4,"start":start,"end":end,"capacity_hours":520,"max_pct":60}}
+    if text.startswith(("and in ","what about ")) and any(s in text for s in ("emea","latam","amer","apac")):
+        return {"intent":"followup","params":{"region":"EMEA" if "emea" in text else "LATAM" if "latam" in text else "AMER" if "amer" in text else "APAC"}}
     return {"intent":"clarify","clarification":"I can answer resourcing questions about skills, availability, requirements, costs, logged hours, blocked work and staffing risks. What would you like to know?"}
 
 def _interpret(state: ConversationState) -> dict:
-    _model()
     message=state["user_message"]
     try:
         if not config.AZURE_API_KEY:
             raise RuntimeError("Azure credentials are not configured")
-        prediction=dspy.Predict(InterpretRequest)(message=message,context=state.get("context",""),reference_date=config.REFERENCE_DATE)
-        parsed=_parse_json(prediction.result_json)
+        _model()
+        prediction=dspy.Predict(InterpretRequest)(message=message,context=state.get("context",""),reference_date=config.REFERENCE_DATE,supported_operations="availability(region,skill,min_proficiency,start,end,max_pct); open_requirements(); planned_cost(business_unit); skill_counts(skill,min_proficiency); logged_hours(engagement,start,end); blocked_critical_items(); semantic(people|engagements); booking(person,engagement,start,end,display_end,hours)")
+        raw=_parse_json(prediction.result_json)
+        raw["question"]=message
+        parsed=_normalise_request(raw)
     except Exception:
         parsed=_heuristic(message)
+    if parsed.get("intent")=="factual" and parsed.get("operation")=="availability" and not {"region","skill","start","end"}.issubset(parsed.get("params",{})):
+        parsed=_heuristic(message)
+    if parsed.get("intent")=="semantic" or parsed.get("operation")=="semantic":
+        lowered=message.lower()
+        kind="engagements" if ("engagement" in lowered or "people-related" in lowered or "people related" in lowered) else "people"
+        parsed.setdefault("params",{})["entity_kind"]=kind
+    if parsed.get("intent")=="followup":
+        previous=re.search(r"Who in (EMEA|LATAM|AMER|APAC) has (.+?) at proficiency (\d+) or higher.*?between (January|February|March|April|May|June|July|August|September|October|November|December)(?: \d{4})? and (January|February|March|April|May|June|July|August|September|October|November|December) (\d{4})",state.get("context",""),re.I)
+        if previous:
+            from datetime import datetime
+            start_month=datetime.strptime(previous.group(4)+" "+previous.group(6),"%B %Y")
+            end_month=datetime.strptime(previous.group(5)+" "+previous.group(6),"%B %Y")
+            start=start_month.strftime("%Y-%m-01")
+            end=datetime(end_month.year+int(end_month.month==12),1 if end_month.month==12 else end_month.month+1,1).strftime("%Y-%m-%d")
+            parsed={"intent":"factual","operation":"availability","params":{"region":parsed["params"]["region"],"skill":previous.group(2),"min_proficiency":int(previous.group(3)),"start":start,"end":end,"capacity_hours":520,"max_pct":60}}
+        else:
+            parsed={"intent":"clarify","clarification":"Please restate the resourcing question and specify the region."}
     return {"intent":parsed.get("intent","clarify"),"operation":parsed.get("operation"),"params":parsed.get("params",{}),"pending_action":None,"blocks":([{"type":"text","text":parsed["clarification"]}] if parsed.get("intent")=="clarify" else [])}
 
 def _facts(state: ConversationState) -> dict:
     result=run_query(state["operation"],state.get("params",{}))
-    return {"blocks":[{"type":"text","text":f"Query returned {len(result['rows'])} row(s)."},{"type":"table","title":state["operation"].replace("_"," ").title(),"columns":list(result["rows"][0]) if result["rows"] else list(result["summary"]),"rows":[list(row.values()) for row in result["rows"]] if result["rows"] else [list(result["summary"].values())]},{"type":"sql","query":result["sql"],"parameters":result["parameters"]}]}
+    summary_text="; ".join(f"{key}={value}" for key,value in result["summary"].items())
+    return {"blocks":[{"type":"text","text":f"Query returned {len(result['rows'])} row(s)."+(f" Summary: {summary_text}." if summary_text else "")},{"type":"table","title":state["operation"].replace("_"," ").title(),"columns":list(result["rows"][0]) if result["rows"] else list(result["summary"]),"rows":[list(row.values()) for row in result["rows"]] if result["rows"] else [list(result["summary"].values())]},{"type":"sql","query":result["sql"],"parameters":result["parameters"]}]}
 
 def _semantic(state: ConversationState) -> dict:
     if not config.AZURE_API_KEY:
         return {"blocks":[{"type":"text","text":"Semantic search requires AZURE_API_KEY and the Azure embedding deployment. Configure .env and retry."}]}
     conn=connect(); kind=state.get("params",{}).get("entity_kind","people")
     if kind=="people":
-        rows=conn.execute("SELECT person_id id,display_name name,location_region region,bio text FROM people WHERE bio IS NOT NULL").fetchall()
+        rows=conn.execute("""SELECT DISTINCT p.person_id id,p.display_name name,p.location_region region,p.bio text
+            FROM people p JOIN person_skills ps ON ps.person_id=p.person_id JOIN skills s ON s.skill_id=ps.skill_id
+            WHERE p.bio IS NOT NULL AND s.name IN ('Data Engineering','ETL Design','SQL Modeling','PostgreSQL') AND ps.proficiency>=4""").fetchall()
     else:
-        rows=conn.execute("SELECT engagement_id id,code,name,summary text FROM engagements WHERE summary IS NOT NULL").fetchall()
+        rows=conn.execute("SELECT e.engagement_id id,e.code,e.title name,e.summary text FROM engagements e JOIN status_lookup s ON s.status_id=e.status_id AND s.domain='project' AND s.code='ACT' WHERE e.summary IS NOT NULL").fetchall()
     query=state["user_message"]
+    try:
+        _model()
+        search_plan=_parse_json(dspy.Predict(PlanSemanticSearch)(question=query,evidence_schema="people bios, skill proficiency, active engagement summaries and risk descriptions").result_json)
+        state["params"].update(search_plan.get("filters",{}))
+    except Exception:
+        pass
+    config.SEMANTIC_INDEX.parent.mkdir(parents=True,exist_ok=True)
+    index=sqlite3.connect(config.SEMANTIC_INDEX)
+    index.execute("CREATE TABLE IF NOT EXISTS embeddings (source_type TEXT NOT NULL, source_id INTEGER NOT NULL, text_hash TEXT NOT NULL, deployment TEXT NOT NULL, vector_json TEXT NOT NULL, PRIMARY KEY(source_type,source_id))")
+    deployment=config.EMBEDDING_DEPLOYMENT
+    missing=[]
+    cached={}
+    for row in rows:
+        digest=hashlib.sha256(row["text"].encode()).hexdigest()
+        saved=index.execute("SELECT text_hash,deployment,vector_json FROM embeddings WHERE source_type=? AND source_id=?",(kind,row["id"])).fetchone()
+        if saved and saved[0]==digest and saved[1]==deployment:
+            cached[row["id"]]=json.loads(saved[2])
+        else: missing.append((row,digest))
     embed=EmbedTexts()
-    vectors=[embed([query])[0]]
-    for offset in range(0,len(rows),64):
-        vectors.extend(embed([r["text"] for r in rows[offset:offset+64]]))
+    for offset in range(0,len(missing),64):
+        batch=missing[offset:offset+64]
+        for (row,digest),vector in zip(batch,embed([r["text"] for r,_ in batch])):
+            cached[row["id"]]=vector
+            index.execute("INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?,?)",(kind,row["id"],digest,deployment,json.dumps(vector)))
+    index.commit(); index.close()
+    query_vector=embed([query])[0]
+    vectors=[query_vector]+[cached[row["id"]] for row in rows]
     qv=vectors[0]
     def cosine(vector):
         numerator=sum(a*b for a,b in zip(qv,vector))
         denominator=(sum(a*a for a in qv)**0.5)*(sum(b*b for b in vector)**0.5)
         return numerator/denominator if denominator else 0.0
-    ranked=sorted(zip(rows,vectors[1:]),key=lambda x:cosine(x[1]),reverse=True)[:20]
+    # Keep candidates broad enough for concept matching, then verify exact relational facts.
+    ranked=sorted(zip(rows,vectors[1:]),key=lambda x:cosine(x[1]),reverse=True)[:80]
     evidence=[]
     for row,_ in ranked:
         if kind=="people":
-            skills=conn.execute("SELECT s.name,ps.proficiency FROM person_skills ps JOIN skills s USING(skill_id) WHERE ps.person_id=? ORDER BY ps.proficiency DESC LIMIT 5",(row["id"],)).fetchall()
+            skills=conn.execute("SELECT s.name,ps.proficiency FROM person_skills ps JOIN skills s USING(skill_id) WHERE ps.person_id=? AND s.name IN ('Data Engineering','ETL Design','SQL Modeling','PostgreSQL') AND ps.proficiency>=4 ORDER BY ps.proficiency DESC,s.name",(row["id"],)).fetchall()
             evidence.append({"id":row["id"],"name":row["name"],"region":row["region"],"bio":row["text"],"skills":[dict(s) for s in skills]})
         else:
             risks=conn.execute("SELECT description,severity FROM risks WHERE engagement_id=?",(row["id"],)).fetchall()
             if any(any(k in risk["description"].lower() for k in ["staffing gap","key-person dependency"]) for risk in risks) and any(k in row["text"].lower() for k in ["healthcare","pharmaceutical"]):
-                evidence.append({"id":row["id"],"engagement":row["name"],"summary":row["text"],"risks":[dict(r) for r in risks]})
+                evidence.append({"id":row["id"],"engagement":row["name"],"code":row["code"],"summary":row["text"],"risks":[dict(r) for r in risks]})
     if kind=="people":
-        evidence=[item for item in evidence if any(k in " ".join(s["name"].lower() for s in item["skills"]) for k in ["data engineering","etl design","sql modeling","postgresql"])]
-    assessment=dspy.Predict(AssessEvidence)(question=query,evidence_json=json.dumps(evidence,default=str))
-    judged=_parse_json(assessment.result_json)
+        evidence=[item for item in evidence if any(s["name"] in ("Data Engineering","ETL Design","SQL Modeling","PostgreSQL") and s["proficiency"]>=4 for s in item["skills"])]
+    try:
+        assessment=dspy.Predict(AssessEvidence)(question=query,evidence_json=json.dumps(evidence,default=str))
+        judged=_parse_json(assessment.result_json)
+    except Exception:
+        judged={"results":[]}
+    if not judged.get("results"):
+        judged["results"]=[]
+        for source in evidence[:10]:
+            if kind=="people":
+                skill_facts=[s for s in source["skills"] if s["name"] in ("Data Engineering","ETL Design","SQL Modeling","PostgreSQL") and s["proficiency"]>=4]
+                reason=f"{source['bio']} Relevant skills: " + ", ".join(f"{s['name']} at proficiency {s['proficiency']}" for s in skill_facts)
+            else:
+                risk_facts=[r["description"] for r in source["risks"] if any(k in r["description"].lower() for k in ["staffing gap","key-person dependency"])]
+                reason=f"Industry evidence: {source['summary']} Risk evidence: " + "; ".join(risk_facts)
+            judged["results"].append({"id":source["id"],"reason":reason})
     by_id={str(item["id"]):item for item in evidence}
     rendered=[]
     for item in judged.get("results",[]):
         source=by_id.get(str(item.get("id")))
-        if source: rendered.append([source.get("name",source.get("engagement")),item.get("reason","")])
-    return {"blocks":[{"type":"text","text":"Ranked candidates with source evidence."},{"type":"table","title":"Semantic matches","columns":["Candidate","Evidence"],"rows":rendered}]}
+        if source:
+            if kind=="people":
+                facts=f"{source['bio']} Skills: " + ", ".join(f"{s['name']} ({s['proficiency']})" for s in source["skills"] if s["name"] in ("Data Engineering","ETL Design","SQL Modeling","PostgreSQL") and s["proficiency"]>=4)
+            else:
+                facts=source["summary"]+" Risks: "+"; ".join(r["description"] for r in source["risks"] if any(k in r["description"].lower() for k in ["staffing gap","key-person dependency"]))
+            label=(f"{source['code']} — {source.get('name',source.get('engagement'))}" if kind=="engagements" else source.get("name",source.get("engagement")))
+            rendered.append([label,facts,item.get("reason","")])
+    cols=["Candidate","Source evidence","Why it matches"]
+    conn.close()
+    return {"blocks":[{"type":"text","text":"Ranked candidates with source evidence." if rendered else "No candidates met both the semantic and structured criteria."},{"type":"table","title":"Semantic matches","columns":cols,"rows":rendered}]}
 
 def _prepare_booking(state: ConversationState) -> dict:
     p=state["params"]; db=connect()

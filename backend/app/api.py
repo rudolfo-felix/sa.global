@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from typing import Any, Literal, Union, Annotated
 from . import config
 from .db import operational_db
 from .agent import make_graph, resume_confirmation
@@ -14,16 +15,28 @@ async def lifespan(app: FastAPI):
 app=FastAPI(title="Resourcing Assistant API",version="1.0.0",lifespan=lifespan)
 
 class MessageRequest(BaseModel): text: str=Field(min_length=1,max_length=4000)
-class ConfirmRequest(BaseModel): action_id: str; decision: str
+class ConfirmRequest(BaseModel): action_id: str=Field(min_length=1); decision: Literal["approve","reject"]
+class TextBlock(BaseModel): type: Literal["text"]; text: str
+class TableBlock(BaseModel): type: Literal["table"]; title: str; columns: list[str]; rows: list[list[Any]]
+class SqlBlock(BaseModel): type: Literal["sql"]; query: str; parameters: dict[str,Any]
+class ConfirmationBlock(BaseModel): type: Literal["confirmation"]; action_id: str; title: str; fields: dict[str,Any]
+ResponseBlock=Annotated[Union[TextBlock,TableBlock,SqlBlock,ConfirmationBlock],Field(discriminator="type")]
+class ThreadCreated(BaseModel): thread_id: str
+class BlocksResponse(BaseModel): thread_id: str; blocks: list[ResponseBlock]
+class MessageRecord(BaseModel): role: str; text: str | None=None; blocks: list[ResponseBlock] | None=None
+class ThreadResponse(BaseModel): thread_id: str; messages: list[MessageRecord]; pending_action: dict[str,Any] | None=None
+class BookingResult(BaseModel): decision: str; action_id: str; status: str; booking_id: int | None=None
+class ConfirmResponse(BaseModel): thread_id: str; result: BookingResult
+class HealthResponse(BaseModel): status: str
 
-@app.post("/threads",status_code=201)
+@app.post("/threads",status_code=201,response_model=ThreadCreated)
 def create_thread():
     import uuid
     thread_id=str(uuid.uuid4())
     app.state.graph.update_state({"configurable":{"thread_id":thread_id}},{"messages":[],"pending_action":None})
     return {"thread_id":thread_id}
 
-@app.post("/threads/{thread_id}/messages")
+@app.post("/threads/{thread_id}/messages",response_model=BlocksResponse)
 def send_message(thread_id: str, request: MessageRequest):
     cfg={"configurable":{"thread_id":thread_id}}
     try:
@@ -41,16 +54,15 @@ def send_message(thread_id: str, request: MessageRequest):
     except LookupError: raise HTTPException(404,"Unknown thread")
     except RuntimeError as exc: raise HTTPException(503,str(exc))
 
-@app.post("/threads/{thread_id}/confirm")
+@app.post("/threads/{thread_id}/confirm",response_model=ConfirmResponse)
 def confirm(thread_id: str, request: ConfirmRequest):
-    if request.decision not in ("approve","reject"): raise HTTPException(422,"decision must be approve or reject")
     try:
         result=resume_confirmation(app.state.graph,thread_id,request.action_id,request.decision)
         return {"thread_id":thread_id,"result":result}
     except LookupError as exc: raise HTTPException(409,str(exc))
     except ValueError as exc: raise HTTPException(409,str(exc))
 
-@app.get("/threads/{thread_id}")
+@app.get("/threads/{thread_id}",response_model=ThreadResponse)
 def get_thread(thread_id: str):
     try:
         state=app.state.graph.get_state({"configurable":{"thread_id":thread_id}})
@@ -58,6 +70,6 @@ def get_thread(thread_id: str):
         return {"thread_id":thread_id,"messages":state.values.get("messages",[]),"pending_action":state.values.get("pending_action")}
     except LookupError: raise HTTPException(404,"Unknown thread")
 
-@app.get("/health")
+@app.get("/health",response_model=HealthResponse)
 def health(): return {"status":"ok"}
 

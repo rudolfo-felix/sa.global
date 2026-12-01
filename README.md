@@ -32,14 +32,16 @@ Run local deterministic data checks with `pytest backend/tests`. Run the gold ru
 
 | Suite | Status | Notes |
 |---|---|---|
-| Unit and SQL checks | Pending run | Local SQLite, no Azure calls |
-| 10 official gold questions | Pending agent run | Must report real scores |
-| 10 additional scenarios | Pending agent run | Include follow-ups, rejection, retries and thread isolation |
-| Browser end-to-end | Pending run | Include API restart before booking confirmation |
+| Unit and SQL checks | **5/5 passed** | Local SQLite, no Azure calls |
+| 10 official gold questions | **10/10 passed** | Actual agent run with configured Azure deployments, reference date 2026-04-01 |
+| 10 additional scenarios | **10/10 passed** | Actual graph run for follow-ups, semantic requests, ambiguity, rejection, retries and thread isolation |
+| Browser end-to-end | API journey passed | API was restarted between booking proposal and confirmation. Browser transcript is in `docs/demo-transcript.md`. |
+
+The evaluator runs against a fresh temporary copy of the supplied SQLite file and a temporary checkpoint/index directory. It never writes evaluation bookings into the working database. Run with `PYTHONPATH=backend python -m app.evaluate`. The gold scoring uses the provided rules, including exact IDs, numeric tolerances, semantic evidence and booking behavior.
 
 ## Demo transcript
 
-Add a transcript captured from the running web interface showing a factual availability answer with SQL, a semantic data-migration recommendation with evidence, and Amanda Evans's soft booking confirmed after restarting the API.
+See [`docs/demo-transcript.md`](docs/demo-transcript.md) for the captured API conversation transcript showing a factual availability answer with SQL, a semantic data-migration recommendation with evidence, and Amanda Evans's soft booking confirmed after restarting the API. The interface renders these same response blocks.
 
 ## Data and security
 

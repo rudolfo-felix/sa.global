@@ -32,12 +32,18 @@ Run local deterministic data checks with `pytest backend/tests`. Run the gold ru
 
 | Suite | Status | Notes |
 |---|---|---|
-| Unit and SQL checks | **5/5 passed** | Local SQLite, no Azure calls |
+| Unit, parsing and serialization checks | **12/12 passed** | Local SQLite, no Azure calls |
 | 10 official gold questions | **10/10 passed** | Actual agent run with configured Azure deployments, reference date 2026-04-01 |
 | 10 additional scenarios | **10/10 passed** | Actual graph run for follow-ups, semantic requests, ambiguity, rejection, retries and thread isolation |
-| Browser end-to-end | API journey passed | API was restarted between booking proposal and confirmation. Browser transcript is in `docs/demo-transcript.md`. |
+| Browser end-to-end | Passed | Live UI checked availability, regional follow-up, semantic recommendation, April 1–30 booking proposal and rejection; API restart/confirmation is captured in `docs/demo-transcript.md`. |
 
 The evaluator runs against a fresh temporary copy of the supplied SQLite file and a temporary checkpoint/index directory. It never writes evaluation bookings into the working database. Run with `PYTHONPATH=backend python -m app.evaluate`. The gold scoring uses the provided rules, including exact IDs, numeric tolerances, semantic evidence and booking behavior.
+
+## Prompt coverage and token handling
+
+The UI is a conversational input for these supported request families: availability by skill/region/period, open critical requirements, planned cost, skill counts by region, logged hours by engagement/period, blocked critical work, semantic people recommendations, semantic engagement/risk search, soft-booking proposals, and out-of-scope weather refusal. The full ten official questions and ten named custom scenarios are verified against the actual agent and Azure deployments. This does not guarantee correct handling of every arbitrary wording or unrelated request; unclear, unsupported or invalid requests should be clarified or refused. Dates and supported skills should be stated explicitly where possible.
+
+The interpreter receives the current message and only the previous user turn (up to 1,200 characters), not the prior SQL/table response. Semantic candidate evidence is capped at 12 items and flattened to uniform fields. The runtime counts the candidate payload with the `gpt-4.1-mini` tokenizer and chooses TOON only when it is smaller than compact JSON. On a 12-person payload sampled from the supplied database, the measured payload was 588 tokens as compact JSON and 511 as TOON (13.1% fewer); this is a payload-only measurement, not a total request or cost claim. Nested evidence that TOON expands falls back to JSON. Embeddings are cached by source text hash and deployment. Logs record estimated input/output payload tokens, latency and chosen evidence format without recording prompt contents. DSPy output is parsed as JSON and validated with Pydantic before routing; candidate IDs from evidence assessments must match the supplied shortlist.
 
 ## Demo transcript
 

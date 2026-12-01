@@ -8,6 +8,10 @@ The LangGraph routes an interpreted request to a factual query, semantic retriev
 
 LangGraph checkpoints live in `data/runtime/checkpoints.sqlite`, keyed by thread ID. The operational PSA copy and idempotency receipts live in `data/runtime/psa.sqlite`. Structured questions use fixed parameterized SQL operations. Bios, engagement summaries and risk descriptions are indexed separately by source ID and embedding version, then joined back to verified SQLite facts. Avatar blobs are ignored.
 
+## Token budget and model output validation
+
+Only the latest prior user utterance (up to 1,200 characters) is sent as follow-up context; prior tables and SQL stay in the thread history but are not repeated to the model. Semantic retrieval uses embeddings for broad local ranking, then sends at most 12 candidates to the assessor. Candidate fields are flattened to a uniform primitive record. Runtime compares TOON and compact JSON with the `gpt-4.1-mini` tokenizer and sends whichever is smaller; TOON is not used for API payloads or model output. DSPy model calls have a 700-token output cap and payload-only token/latency estimates are logged without text. JSON objects are parsed and validated with Pydantic; unknown operations and candidate IDs are rejected. The TOON package is pinned to the official Python implementation version used by this take-home.
+
 ## Safe write
 
 The graph stores a booking proposal and waits before any write. Confirmation is associated with its thread and action ID. A transaction inserts the soft booking and a unique application receipt together. A retry returns the prior booking ID. Rejection creates no booking. The original database is retained as the seed for the operational copy.

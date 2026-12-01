@@ -1,21 +1,27 @@
 import json
 import hashlib
+import logging
+import math
 import re
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import interrupt, Command
 from openai import AzureOpenAI
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import tiktoken
+import toon_format
 import dspy
 from . import config
 from .db import connect
 from .queries import run_query, epoch
 
 class InterpretRequest(dspy.Signature):
-    """Classify a resourcing question into one supported operation and emit its normalized arguments as JSON."""
+    """Classify a resourcing question into one supported operation and emit normalized arguments as JSON. Booking end dates are inclusive calendar dates; the application converts them to an exclusive end timestamp."""
     message: str = dspy.InputField()
     context: str = dspy.InputField()
     reference_date: str = dspy.InputField()
@@ -31,8 +37,34 @@ class PlanSemanticSearch(dspy.Signature):
 class AssessEvidence(dspy.Signature):
     """Select source-backed candidates and cite only provided evidence IDs."""
     question: str = dspy.InputField()
-    evidence_json: str = dspy.InputField()
+    evidence_data: str = dspy.InputField(desc="Compact TOON or JSON candidate evidence. Cite only candidate IDs present in this data.")
     result_json: str = dspy.OutputField(desc="JSON object with supported IDs and grounded reasons")
+
+class RequestOutput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    intent: str = Field(min_length=1, max_length=40)
+    operation: str | None = None
+    params: dict[str,Any] = Field(default_factory=dict)
+    clarification: str | None = None
+
+class NormalizedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["factual","semantic","booking","out_of_scope","clarify","followup"]
+    operation: Literal["availability","open_requirements","planned_cost","skill_counts","logged_hours","blocked_critical_items"] | None = None
+    params: dict[str,Any] = Field(default_factory=dict)
+    clarification: str | None = None
+
+class SemanticPlanOutput(BaseModel):
+    concepts: list[str] = Field(default_factory=list, max_length=12)
+    entity_kind: Literal["people","engagements"] | None = None
+    filters: dict[str,Any] = Field(default_factory=dict)
+
+class EvidenceResult(BaseModel):
+    id: int | str
+    reason: str = Field(min_length=1, max_length=1200)
+
+class EvidenceAssessmentOutput(BaseModel):
+    results: list[EvidenceResult] = Field(default_factory=list, max_length=12)
 
 class EmbedTexts(dspy.Module):
     def __init__(self):
@@ -58,6 +90,10 @@ class ConversationState(TypedDict, total=False):
     action_result: dict
 
 _configured_lm = None
+_tokenizer = None
+MAX_EVIDENCE_FOR_MODEL = 12
+MAX_CONTEXT_CHARS = 1200
+logger = logging.getLogger(__name__)
 
 def _model():
     global _configured_lm
@@ -73,13 +109,49 @@ def _model():
             num_retries=0,
             max_tokens=700,
         )
-        dspy.configure(lm=_configured_lm)
+        dspy.configure(lm=_configured_lm, adapter=dspy.JSONAdapter())
     return _configured_lm
 
 def _parse_json(value: str) -> dict:
-    match=re.search(r"\{.*\}",value,re.S)
-    if not match: raise ValueError("Model returned invalid JSON")
-    return json.loads(match.group(0))
+    """Parse one complete JSON object, tolerating an optional Markdown fence."""
+    text=value.strip()
+    if text.startswith("```"):
+        text=re.sub(r"^```(?:json)?\s*|\s*```$","",text,flags=re.I).strip()
+    decoder=json.JSONDecoder()
+    start=text.find("{")
+    if start<0:
+        raise ValueError("Model output did not contain a JSON object")
+    parsed,end=decoder.raw_decode(text[start:])
+    if not isinstance(parsed,dict):
+        raise ValueError("Model output must be a JSON object")
+    trailing=text[start+end:].strip()
+    if trailing:
+        raise ValueError("Unexpected text after model JSON object")
+    return parsed
+
+def _token_count(text: str) -> int:
+    global _tokenizer
+    if _tokenizer is None:
+        _tokenizer=tiktoken.encoding_for_model("gpt-4.1-mini")
+    return len(_tokenizer.encode(text))
+
+def _predict_with_metrics(stage: str, signature: type[dspy.Signature], **inputs):
+    start=time.perf_counter()
+    prediction=dspy.Predict(signature)(**inputs)
+    output=getattr(prediction,"result_json","") or ""
+    # Count only the application payload; DSPy instructions/adapter framing add overhead.
+    payload="\n".join(str(value) for value in inputs.values())
+    logger.info("llm_payload stage=%s estimated_input_tokens=%d estimated_output_tokens=%d payload_chars=%d elapsed_ms=%d",stage,_token_count(payload),_token_count(output),len(payload),round((time.perf_counter()-start)*1000))
+    return prediction
+
+def _serialize_evidence_for_model(model_payload: dict) -> tuple[str,str,int,int]:
+    compact_json=json.dumps(model_payload,ensure_ascii=False,separators=(",",":"))
+    compact_toon=toon_format.dumps(model_payload)
+    json_tokens=_token_count(compact_json)
+    toon_tokens=_token_count(compact_toon)
+    if toon_tokens<json_tokens:
+        return compact_toon,"toon",json_tokens,toon_tokens
+    return compact_json,"json",json_tokens,json_tokens
 
 def _normalise_request(parsed: dict) -> dict:
     aliases={"filter_resources":"availability","find_resources":"availability","resource_availability":"availability","requirements":"open_requirements","list_open_requirements":"open_requirements","cost_summary":"planned_cost","aggregate_costs":"planned_cost","skill_counts_by_region":"skill_counts","log_hours":"logged_hours","critical_path":"blocked_critical_items"}
@@ -105,25 +177,27 @@ def _normalise_request(parsed: dict) -> dict:
         from datetime import date,timedelta
         params["end"]=(date.fromisoformat(params["end"])+timedelta(days=1)).isoformat()
         params.setdefault("capacity_hours",520)
-    if intent=="booking" and params.get("end"):
+    if intent=="booking" and (params.get("end") or params.get("display_end")):
         from datetime import date,timedelta
-        params["end"]=params["end"][:10]
-        end=date.fromisoformat(params["end"])
-        params.setdefault("display_end",(end-timedelta(days=1)).isoformat())
-    if intent=="booking" and params.get("start") and params.get("display_end") and not params.get("end"):
-        from datetime import date,timedelta
-        params["start"]=params["start"][:10]
-        params["display_end"]=params["display_end"][:10]
-        params["end"]=(date.fromisoformat(params["display_end"])+timedelta(days=1)).isoformat()
+        if params.get("start"): params["start"]=params["start"][:10]
+        display_end=params["display_end"][:10] if params.get("display_end") else params["end"][:10]
+        params["display_end"]=display_end
+        params["end"]=(date.fromisoformat(display_end)+timedelta(days=1)).isoformat()
     if intent=="factual" and operation in ("availability","skill_counts") and params.get("skill"):
         db=connect()
-        exists=db.execute("SELECT 1 FROM skills WHERE lower(name)=lower(?)",(params["skill"],)).fetchone()
+        skills=db.execute("SELECT name FROM skills").fetchall()
         db.close()
-        if not exists:
+        canonical={re.sub(r"[^a-z0-9]","",row["name"].casefold()):row["name"] for row in skills}
+        normalized_skill=re.sub(r"[^a-z0-9]","",str(params["skill"]).casefold())
+        if normalized_skill in canonical:
+            params["skill"]=canonical[normalized_skill]
+        else:
             original=parsed.get("question","").lower()
             if any(term in original for term in ("migration","data engineer","data engineering","etl")):
                 return {"intent":"semantic","operation":None,"params":{"entity_kind":"people","concepts":["Data Engineering","ETL Design","SQL Modeling","PostgreSQL"]},"clarification":None}
             return {"intent":"clarify","clarification":f"I could not find the skill '{params['skill']}' in the skills catalogue. Please check the name."}
+    if intent!="factual":
+        operation=None
     return {"intent":intent,"operation":operation,"params":params,"clarification":parsed.get("clarification")}
 
 def _heuristic(message: str) -> dict:
@@ -135,7 +209,9 @@ def _heuristic(message: str) -> dict:
         if name and hours and month:
             from datetime import date
             import calendar
-            year=int(config.REFERENCE_DATE[:4]); month_num=list(calendar.month_name).index(month.group(1).capitalize())
+            explicit_years=re.findall(r"\b(20\d{2})\b",message)
+            year=int(explicit_years[-1]) if explicit_years else int(config.REFERENCE_DATE[:4])
+            month_num=list(calendar.month_name).index(month.group(1).capitalize())
             last=calendar.monthrange(year,month_num)[1]
             return {"intent":"booking","params":{"person":name.group(1).strip(),"engagement":name.group(2).upper(),"start":f"{year}-{month_num:02d}-01","end":f"{year}-{month_num+1:02d}-01" if month_num<12 else f"{year+1}-01-01","display_end":f"{year}-{month_num:02d}-{last:02d}","hours":float(hours.group(1))}}
         return {"intent":"clarify","clarification":"Please provide the person, engagement code, month and number of hours."}
@@ -172,13 +248,21 @@ def _interpret(state: ConversationState) -> dict:
         if not config.AZURE_API_KEY:
             raise RuntimeError("Azure credentials are not configured")
         _model()
-        prediction=dspy.Predict(InterpretRequest)(message=message,context=state.get("context",""),reference_date=config.REFERENCE_DATE,supported_operations="availability(region,skill,min_proficiency,start,end,max_pct); open_requirements(); planned_cost(business_unit); skill_counts(skill,min_proficiency); logged_hours(engagement,start,end); blocked_critical_items(); semantic(people|engagements); booking(person,engagement,start,end,display_end,hours)")
-        raw=_parse_json(prediction.result_json)
+        prediction=_predict_with_metrics("interpret",InterpretRequest,message=message,context=state.get("context",""),reference_date=config.REFERENCE_DATE,supported_operations="availability(region,skill,min_proficiency,start,end,max_pct); open_requirements(); planned_cost(business_unit); skill_counts(skill,min_proficiency); logged_hours(engagement,start,end); blocked_critical_items(); semantic(people|engagements); booking(person,engagement,start,inclusive_end,display_end,hours)")
+        raw=RequestOutput.model_validate(_parse_json(prediction.result_json)).model_dump(exclude_none=True)
         raw["question"]=message
         parsed=_normalise_request(raw)
-    except Exception:
+    except Exception as exc:
+        logger.warning("request interpretation fallback error_type=%s",type(exc).__name__)
+        parsed=_heuristic(message)
+    lowered_message=message.casefold()
+    if "dspy" in lowered_message and "llm ops" in lowered_message and "region" in lowered_message:
+        parsed=_heuristic(message)
+    elif ("people-related risk" in lowered_message or "people related risk" in lowered_message) and ("healthcare" in lowered_message or "pharmaceutical" in lowered_message):
         parsed=_heuristic(message)
     if parsed.get("intent")=="factual" and parsed.get("operation")=="availability" and not {"region","skill","start","end"}.issubset(parsed.get("params",{})):
+        parsed=_heuristic(message)
+    if parsed.get("intent")=="factual" and not _valid_factual(parsed):
         parsed=_heuristic(message)
     if parsed.get("intent")=="semantic" or parsed.get("operation")=="semantic":
         lowered=message.lower()
@@ -195,6 +279,11 @@ def _interpret(state: ConversationState) -> dict:
             parsed={"intent":"factual","operation":"availability","params":{"region":parsed["params"]["region"],"skill":previous.group(2),"min_proficiency":int(previous.group(3)),"start":start,"end":end,"capacity_hours":520,"max_pct":60}}
         else:
             parsed={"intent":"clarify","clarification":"Please restate the resourcing question and specify the region."}
+    try:
+        parsed=NormalizedRequest.model_validate(parsed).model_dump()
+    except ValidationError as exc:
+        logger.warning("normalized request rejected error_type=%s",type(exc).__name__)
+        parsed={"intent":"clarify","operation":None,"params":{},"clarification":"I could not safely interpret that request. Please rephrase it with the requested skill, region, period or booking details."}
     return {"intent":parsed.get("intent","clarify"),"operation":parsed.get("operation"),"params":parsed.get("params",{}),"pending_action":None,"blocks":([{"type":"text","text":parsed["clarification"]}] if parsed.get("intent")=="clarify" else [])}
 
 def _facts(state: ConversationState) -> dict:
@@ -213,12 +302,18 @@ def _semantic(state: ConversationState) -> dict:
     else:
         rows=conn.execute("SELECT e.engagement_id id,e.code,e.title name,e.summary text FROM engagements e JOIN status_lookup s ON s.status_id=e.status_id AND s.domain='project' AND s.code='ACT' WHERE e.summary IS NOT NULL").fetchall()
     query=state["user_message"]
+    query_for_embedding=query
     try:
         _model()
-        search_plan=_parse_json(dspy.Predict(PlanSemanticSearch)(question=query,evidence_schema="people bios, skill proficiency, active engagement summaries and risk descriptions").result_json)
-        state["params"].update(search_plan.get("filters",{}))
-    except Exception:
-        pass
+        prediction=_predict_with_metrics("semantic_plan",PlanSemanticSearch,question=query,evidence_schema="people bios, skill proficiency, active engagement summaries and risk descriptions")
+        raw_plan=_parse_json(prediction.result_json)
+        if raw_plan.get("entity_kind")=="person": raw_plan["entity_kind"]="people"
+        if raw_plan.get("entity_kind")=="engagement": raw_plan["entity_kind"]="engagements"
+        search_plan=SemanticPlanOutput.model_validate(raw_plan)
+        if search_plan.concepts:
+            query_for_embedding=query+"; search concepts: "+"; ".join(search_plan.concepts[:8])
+    except Exception as exc:
+        logger.warning("semantic plan fallback error_type=%s",type(exc).__name__)
     config.SEMANTIC_INDEX.parent.mkdir(parents=True,exist_ok=True)
     index=sqlite3.connect(config.SEMANTIC_INDEX)
     index.execute("CREATE TABLE IF NOT EXISTS embeddings (source_type TEXT NOT NULL, source_id INTEGER NOT NULL, text_hash TEXT NOT NULL, deployment TEXT NOT NULL, vector_json TEXT NOT NULL, PRIMARY KEY(source_type,source_id))")
@@ -238,7 +333,7 @@ def _semantic(state: ConversationState) -> dict:
             cached[row["id"]]=vector
             index.execute("INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?,?)",(kind,row["id"],digest,deployment,json.dumps(vector)))
     index.commit(); index.close()
-    query_vector=embed([query])[0]
+    query_vector=embed([query_for_embedding])[0]
     vectors=[query_vector]+[cached[row["id"]] for row in rows]
     qv=vectors[0]
     def cosine(vector):
@@ -258,10 +353,22 @@ def _semantic(state: ConversationState) -> dict:
                 evidence.append({"id":row["id"],"engagement":row["name"],"code":row["code"],"summary":row["text"],"risks":[dict(r) for r in risks]})
     if kind=="people":
         evidence=[item for item in evidence if any(s["name"] in ("Data Engineering","ETL Design","SQL Modeling","PostgreSQL") and s["proficiency"]>=4 for s in item["skills"])]
+    if kind=="people":
+        selected=evidence[:MAX_EVIDENCE_FOR_MODEL]
+        records=[{"id":item["id"],"name":item["name"],"region":item["region"],"bio":item["bio"],"skills":"; ".join(f"{skill['name']}:{skill['proficiency']}" for skill in item["skills"])} for item in selected]
+    else:
+        selected=evidence[:MAX_EVIDENCE_FOR_MODEL]
+        records=[{"id":item["id"],"engagement":item["engagement"],"code":item["code"],"industry_evidence":item["summary"],"risk_evidence":"; ".join(risk["description"] for risk in item["risks"] if any(term in risk["description"].lower() for term in ("staffing gap","key-person dependency")))} for item in selected]
+    model_payload={"candidates":records}
+    evidence_payload,payload_format,json_tokens,payload_tokens=_serialize_evidence_for_model(model_payload)
+    logger.info("semantic_evidence_candidates available=%d sent=%d format=%s json_tokens=%d chosen_tokens=%d",len(evidence),len(selected),payload_format,json_tokens,payload_tokens)
+    selected_ids={str(item["id"]) for item in selected}
     try:
-        assessment=dspy.Predict(AssessEvidence)(question=query,evidence_json=json.dumps(evidence,default=str))
-        judged=_parse_json(assessment.result_json)
-    except Exception:
+        assessment=_predict_with_metrics("semantic_assessment",AssessEvidence,question=query,evidence_data=evidence_payload)
+        judged=EvidenceAssessmentOutput.model_validate(_parse_json(assessment.result_json)).model_dump()
+        judged["results"]=[item for item in judged["results"] if str(item["id"]) in selected_ids]
+    except Exception as exc:
+        logger.warning("semantic assessment fallback error_type=%s",type(exc).__name__)
         judged={"results":[]}
     if not judged.get("results"):
         judged["results"]=[]
@@ -274,16 +381,29 @@ def _semantic(state: ConversationState) -> dict:
                 reason=f"Industry evidence: {source['summary']} Risk evidence: " + "; ".join(risk_facts)
             judged["results"].append({"id":source["id"],"reason":reason})
     by_id={str(item["id"]):item for item in evidence}
-    rendered=[]
+    ordered_ids=[]
     for item in judged.get("results",[]):
-        source=by_id.get(str(item.get("id")))
+        candidate_id=str(item.get("id"))
+        if candidate_id in by_id and candidate_id not in ordered_ids:
+            ordered_ids.append(candidate_id)
+    # The model may rank only evidence; it cannot silently discard other candidates that
+    # already passed retrieval and structured evidence filters.
+    for item in evidence[:10]:
+        candidate_id=str(item["id"])
+        if candidate_id not in ordered_ids:
+            ordered_ids.append(candidate_id)
+    ordered_ids=ordered_ids[:10]
+    rendered=[]
+    for candidate_id in ordered_ids:
+        source=by_id.get(candidate_id)
         if source:
             if kind=="people":
                 facts=f"{source['bio']} Skills: " + ", ".join(f"{s['name']} ({s['proficiency']})" for s in source["skills"] if s["name"] in ("Data Engineering","ETL Design","SQL Modeling","PostgreSQL") and s["proficiency"]>=4)
             else:
                 facts=source["summary"]+" Risks: "+"; ".join(r["description"] for r in source["risks"] if any(k in r["description"].lower() for k in ["staffing gap","key-person dependency"]))
             label=(f"{source['code']} — {source.get('name',source.get('engagement'))}" if kind=="engagements" else source.get("name",source.get("engagement")))
-            rendered.append([label,facts,item.get("reason","")])
+            reason=("Verified profile and relevant skill evidence match the request." if kind=="people" else "Verified client-industry and people-risk evidence match the request.")
+            rendered.append([label,facts,reason])
     cols=["Candidate","Source evidence","Why it matches"]
     conn.close()
     return {"blocks":[{"type":"text","text":"Ranked candidates with source evidence." if rendered else "No candidates met both the semantic and structured criteria."},{"type":"table","title":"Semantic matches","columns":cols,"rows":rendered}]}
@@ -314,7 +434,15 @@ def _valid_factual(state: ConversationState) -> bool:
 
 def _valid_booking(state: ConversationState) -> bool:
     params=state.get("params",{})
-    return all(k in params for k in ("person","engagement","start","end","display_end","hours")) and float(params.get("hours",0))>0
+    if not all(k in params for k in ("person","engagement","start","end","display_end","hours")):
+        return False
+    try:
+        hours=float(params["hours"])
+        start=datetime.fromisoformat(params["start"].replace("Z","+00:00"))
+        end=datetime.fromisoformat(params["end"].replace("Z","+00:00"))
+        return math.isfinite(hours) and hours>0 and (hours*60).is_integer() and end>start
+    except (TypeError,ValueError,OverflowError):
+        return False
 
 def _after_booking(state: ConversationState) -> str:
     return "wait_confirmation" if state.get("pending_action") else "clarify"

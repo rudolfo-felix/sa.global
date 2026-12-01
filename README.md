@@ -11,47 +11,79 @@ The diagram below is an **application workflow / data-flow diagram**, not a C4 l
 Green marks work completed for the take-home, orange marks bounded/partial coverage, and grey marks production work outside this assignment. The main path reads top to bottom; scope notes branch from the final response.
 
 ```mermaid
-flowchart TD
-  U["Manager asks in chat"] --> UI["React UI sends message"]
-  UI --> API["FastAPI validates request and loads thread"]
-  API --> GRAPH["LangGraph loads state from SQLite checkpointer"]
-  GRAPH --> INT["DSPy interprets; Pydantic validates slots"]
-  INT --> ROUTE{"Conditional route"}
+flowchart TB
+  USER["👤 Resourcing Manager"]
 
-  ROUTE -->|Factual| SQL["Run fixed, parameterized SQL"]
-  SQL --> FACT["Build answer with rows, SQL and parameters"]
-  ROUTE -->|Semantic| RETRIEVE["Retrieve bios, engagement summaries and risks with Azure embeddings"]
-  RETRIEVE --> VERIFY["Verify candidate facts against SQLite"]
-  VERIFY --> SEM["Build ranked, evidence-backed answer"]
-  ROUTE -->|Booking| VALIDATE["Resolve identities; validate dates and hours"]
-  VALIDATE --> PROPOSE["Save proposal in checkpoint; interrupt before write"]
-  ROUTE -->|Ambiguous / unsupported| CLARIFY["Ask a question or decline safely"]
+  subgraph APP["🏛️ RESOURCING ASSISTANT · REQUEST FLOW"]
+    direction TB
+    UI["💬 React chat"] -->|message + thread ID| API["🌐 FastAPI · validate + load thread"]
+    API --> GRAPH["🧠 LangGraph · restore SQLite checkpoint"]
+    GRAPH --> INTERPRET["🗣️ DSPy interpretation · Pydantic validation"]
+    INTERPRET --> ROUTE{"Conditional route"}
 
-  FACT --> SAVE["API saves typed blocks to thread history"]
-  SEM --> SAVE
-  CLARIFY --> SAVE
-  SAVE --> RENDER["React renders text, tables and SQL"]
+    subgraph READ["📚 READ PATHS"]
+      direction LR
+      SQL["📊 Fixed parameterized SQL"] --> FACTS["Rows + query evidence"]
+      SEARCH["🔎 Semantic retrieval"] --> VERIFY["Verify evidence against SQLite"] --> ANSWER["Grounded ranked answer"]
+    end
 
-  PROPOSE --> CARD["Return confirmation card to React"]
-  CARD --> CHOICE["Manager confirms or rejects"]
-  CHOICE --> CONFIRM["Confirmation endpoint resumes graph checkpoint"]
-  CONFIRM --> VALID["Check thread, action ID and decision"]
-  VALID -->|Confirm| WRITE["Insert one soft booking + receipt in one transaction"]
-  VALID -->|Reject| REJECT["Record rejection; no booking insert"]
-  WRITE --> RESULT["Save terminal result to thread history"]
-  REJECT --> RESULT
-  RESULT --> RENDER
+    subgraph WRITE["✅ CONFIRMATION-GATED BOOKING PATH"]
+      direction TB
+      VALIDATE["Resolve identity · validate dates / hours"] --> PROPOSE["Checkpoint proposal · interrupt before write"]
+      PROPOSE --> CARD["Confirmation card in chat"] --> DECISION["Manager confirms or rejects"]
+      DECISION --> RESUME["Confirm API resumes checkpoint"] --> CHECK["Validate thread · action ID · decision"]
+      CHECK -->|Confirm| INSERT["One soft booking + receipt · one transaction"]
+      CHECK -->|Reject| REJECT["Record rejection · no booking insert"]
+      INSERT --> RESULT["Persist terminal result"]
+      REJECT --> RESULT
+    end
 
-  RENDER --> DONE["🟢 Done: agent, API, UI, 20-scenario evaluation and restart-safe booking demo"]
-  RENDER -. verified scope .-> PARTIAL["🟠 Partial: arbitrary wording and production-scale evaluation are not covered"]
-  RENDER -. production follow-up .-> TODO["⚪ Not done for production: deployment-specific C4, authentication, distributed coordination, monitoring and managed infrastructure"]
+    CLARIFY["❔ Clarify or decline safely"]
+    RESPOND["🧾 API returns typed response blocks"]
+    ROUTE -->|Factual| SQL
+    ROUTE -->|Semantic| SEARCH
+    ROUTE -->|Booking| VALIDATE
+    ROUTE -->|Ambiguous / unsupported| CLARIFY
+    FACTS --> RESPOND
+    ANSWER --> RESPOND
+    CLARIFY --> RESPOND
+    RESULT --> RESPOND
+    RESPOND -->|render text · tables · SQL · action card| UI
+  end
 
-  classDef doneStyle fill:#dcfce7,stroke:#15803d,color:#14532d
-  classDef partialStyle fill:#ffedd5,stroke:#c2410c,color:#7c2d12
-  classDef todoStyle fill:#f1f5f9,stroke:#64748b,color:#334155
-  class U,UI,API,GRAPH,INT,ROUTE,SQL,FACT,RETRIEVE,VERIFY,SEM,VALIDATE,PROPOSE,CLARIFY,SAVE,RENDER,CARD,CHOICE,CONFIRM,VALID,WRITE,REJECT,RESULT,DONE doneStyle
+  subgraph EXTERNAL["☁️ MODEL SERVICE"]
+    FOUNDRY["Azure AI Foundry · chat + embeddings"]
+  end
+
+  USER -->|asks / decides| UI
+  INTERPRET -. reasoning .-> FOUNDRY
+  SEARCH -. embeddings .-> FOUNDRY
+
+  subgraph STATUS["📍 DELIVERY SCOPE"]
+    direction LR
+    DONE["🟢 Done<br/>Agent · API · UI · 20 scenarios<br/>restart-safe booking demo"]
+    PARTIAL["🟠 Partial<br/>Open-ended wording · production-scale<br/>evaluation coverage"]
+    TODO["⚪ Not done for production<br/>Deployment C4 · authentication<br/>distributed coordination · monitoring"]
+  end
+
+  classDef actor fill:#55585c,stroke:#e2e3e5,color:#fff
+  classDef app fill:#292b2f,stroke:#d6d8da,stroke-width:1.5px,color:#fff
+  classDef data fill:#36393d,stroke:#d6d8da,stroke-width:1.5px,color:#fff
+  classDef decision fill:#45484c,stroke:#e2e3e5,stroke-width:1.5px,color:#fff
+  classDef doneStyle fill:#244a36,stroke:#42a66b,color:#e8fff0
+  classDef partialStyle fill:#594025,stroke:#d18b3f,color:#fff0d9
+  classDef todoStyle fill:#3b3e42,stroke:#95999e,color:#f4f5f6
+  class USER actor
+  class UI,API,GRAPH,INTERPRET,SQL,FACTS,SEARCH,VERIFY,ANSWER,VALIDATE,PROPOSE,CARD,DECISION,RESUME,CHECK,INSERT,REJECT,RESULT,CLARIFY,RESPOND,FOUNDRY app
+  class ROUTE decision
+  class DONE doneStyle
   class PARTIAL partialStyle
   class TODO todoStyle
+  style APP fill:#45484c,stroke:#d4d6d8,stroke-width:2px,color:#fff
+  style READ fill:#3d4044,stroke:#c4c6c8,color:#fff
+  style WRITE fill:#3d4044,stroke:#c4c6c8,color:#fff
+  style EXTERNAL fill:#45484c,stroke:#d4d6d8,stroke-width:1.5px,color:#fff
+  style STATUS fill:#45484c,stroke:#d4d6d8,stroke-width:1.5px,color:#fff
 ```
 
 ## Repository layout

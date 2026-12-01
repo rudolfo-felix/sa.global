@@ -1,83 +1,138 @@
-# C4 architecture views
+# C4-style architecture · Mermaid
 
-These C4 level 1–3 views describe the **current take-home implementation**. They are not a production target architecture. The workflow diagram in the [README](../README.md#application-flow-and-delivery-status) describes request and control flow; it is not a C4 view.
+These views use ordinary Mermaid `flowchart` diagrams with nested system/container/component boundaries. That is the visual style used in the SIMBIOSE architecture overview. The headings preserve the C4 meaning: **L1 context**, **L2 containers**, **L3 backend components**. They describe the current take-home implementation, not a production target.
 
-## Level 1 · System context
-
-The resourcing manager uses the assistant to ask staffing questions and request soft bookings. Azure AI Foundry is the only external runtime service. The supplied PSA database is copied into the local application database during setup, so it is shown inside the system at container level rather than as a live external dependency.
+## L1 · System context
 
 ```mermaid
-C4Context
-  title C4 L1 · Resourcing Assistant system context
+flowchart LR
+  MANAGER["👤 Resourcing Manager<br/>asks staffing questions<br/>reviews booking proposals"]
 
-  Person(manager, "Resourcing Manager", "Asks staffing questions; reviews booking proposals.")
-  System(assistant, "Resourcing Assistant", "Answers grounded questions and creates bookings after confirmation.")
-  System_Ext(foundry, "Azure AI Foundry", "Chat reasoning and text embeddings.")
+  subgraph SYSTEM["🏛️ Resourcing Assistant · system boundary"]
+    direction TB
+    ASSISTANT["🤖 Resourcing Assistant<br/>grounded staffing answers<br/>confirmation-gated soft bookings"]
+  end
 
-  Rel(manager, assistant, "Uses chat")
-  Rel(assistant, foundry, "Calls models")
-  UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
+  FOUNDRY["☁️ Azure AI Foundry<br/>gpt-4.1-mini<br/>text-embedding-3-small"]
+
+  MANAGER -->|Web chat · questions / decisions| ASSISTANT
+  ASSISTANT -->|Reasoning · semantic embeddings| FOUNDRY
+
+  classDef actor fill:#55585c,stroke:#e2e3e5,stroke-width:1.5px,color:#ffffff
+  classDef system fill:#25272a,stroke:#e2e3e5,stroke-width:2px,color:#ffffff
+  classDef external fill:#3b3e42,stroke:#c5c7ca,stroke-width:1.5px,color:#ffffff
+  class MANAGER actor
+  class ASSISTANT system
+  class FOUNDRY external
+  style SYSTEM fill:#45484c,stroke:#d4d6d8,stroke-width:2px,color:#ffffff
 ```
 
-## Level 2 · Containers
+The supplied PSA database is copied into local SQLite during setup, so it is shown as an internal data container at L2 rather than a live external system.
 
-The app runs locally as a React/Vite frontend and one Python process containing FastAPI and LangGraph. Three local SQLite files have separate roles: source/operational PSA data and booking receipts, graph checkpoints, and cached semantic embeddings.
+## L2 · Containers
 
 ```mermaid
-C4Container
-  title C4 L2 · Resourcing Assistant containers
+flowchart TB
+  MANAGER["👤 Resourcing Manager"]
+  FOUNDRY["☁️ Azure AI Foundry<br/>chat + embedding deployments"]
 
-  Person(manager, "Resourcing Manager", "Uses the chat UI.")
-  System_Ext(foundry, "Azure AI Foundry", "gpt-4.1-mini and text-embedding-3-small")
+  subgraph SYSTEM["🏛️ RESOURCING ASSISTANT · LOCAL SYSTEM"]
+    direction TB
 
-  System_Boundary(system, "Resourcing Assistant · local take-home") {
-    Container(web, "Chat UI", "React, Vite", "Sends messages and renders typed response blocks.")
-    Container(api, "API and agent", "Python, FastAPI, LangGraph, DSPy", "Routes requests, persists threads and controls booking writes.")
-    ContainerDb(psa, "Operational PSA database", "SQLite", "Seed data and receipts; only confirmed soft bookings are inserted into supplied tables.")
-    ContainerDb(checkpoints, "Graph checkpoints", "SQLite", "Thread state and pending actions survive API restarts.")
-    ContainerDb(semanticIndex, "Semantic index", "SQLite", "Cached vectors for bios, summaries and risks.")
-  }
+    subgraph UX["💬 EXPERIENCE"]
+      WEB["🖥️ Chat UI<br/>React · Vite<br/>thread history · tables · SQL · booking card"]
+    end
 
-  Rel(manager, web, "Uses")
-  Rel(web, api, "Messages / decisions", "HTTP JSON")
-  Rel(api, psa, "Read facts / write booking")
-  Rel(api, checkpoints, "Thread state")
-  Rel(api, semanticIndex, "Cached vectors")
-  Rel(api, foundry, "Chat / embeddings", "HTTPS")
-  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
+    subgraph BACKEND["⚙️ AGENT BACKEND · ONE PYTHON PROCESS"]
+      direction LR
+      API["🌐 FastAPI<br/>typed thread/message/confirm API"]
+      GRAPH["🧠 LangGraph + DSPy<br/>conditional routing · model steps<br/>pause / resume"]
+      API -->|invoke / resume| GRAPH
+    end
+
+    subgraph STORAGE["🗄️ LOCAL SQLITE FILES"]
+      direction LR
+      PSA[("PSA operational copy<br/>source facts + action receipts")]
+      CHECKPOINTS[("Graph checkpoints<br/>thread state + pending actions")]
+      INDEX[("Semantic index<br/>cached text embeddings")]
+    end
+  end
+
+  MANAGER -->|Uses| WEB
+  WEB -->|HTTP · JSON| API
+  GRAPH -->|Read facts · confirmed booking write| PSA
+  GRAPH -->|Persist / restore thread| CHECKPOINTS
+  GRAPH -->|Read / refresh vectors| INDEX
+  GRAPH -->|Chat reasoning · embeddings| FOUNDRY
+
+  classDef actor fill:#55585c,stroke:#e2e3e5,color:#ffffff
+  classDef app fill:#292b2f,stroke:#d6d8da,stroke-width:1.5px,color:#ffffff
+  classDef data fill:#36393d,stroke:#d6d8da,stroke-width:1.5px,color:#ffffff
+  classDef external fill:#3b3e42,stroke:#c5c7ca,stroke-width:1.5px,color:#ffffff
+  class MANAGER actor
+  class WEB,API,GRAPH app
+  class PSA,CHECKPOINTS,INDEX data
+  class FOUNDRY external
+  style SYSTEM fill:#45484c,stroke:#d4d6d8,stroke-width:2px,color:#ffffff
+  style UX fill:#3d4044,stroke:#c4c6c8,color:#ffffff
+  style BACKEND fill:#3d4044,stroke:#c4c6c8,color:#ffffff
+  style STORAGE fill:#3d4044,stroke:#c4c6c8,color:#ffffff
 ```
 
-## Level 3 · Backend components
-
-The component view expands the Python API-and-agent container. The model interprets and assesses evidence, while query construction, entity validation, persistence and the booking transaction remain in application code.
+## L3 · Backend components
 
 ```mermaid
-C4Component
-  title C4 L3 · API and agent components
+flowchart TB
+  WEB["🖥️ React chat<br/>external client"]
+  FOUNDRY["☁️ Azure AI Foundry<br/>chat + embeddings"]
 
-  Container(web, "Chat UI", "React/Vite", "Conversation interface.")
-  ContainerDb(data, "Local SQLite stores", "SQLite files", "Operational PSA copy, graph checkpoints and semantic index; stored in separate files.")
-  System_Ext(foundry, "Azure AI Foundry", "Chat and embedding deployments.")
+  subgraph BACKEND["⚙️ PYTHON API + AGENT CONTAINER"]
+    direction TB
+    API["🌐 Thread API<br/>FastAPI + Pydantic"]
+    GRAPH["🧠 Conversation graph<br/>LangGraph · conditional edges · SQLite checkpointer"]
+    API -->|messages · history · decisions| GRAPH
 
-  Container_Boundary(backend, "Python API and agent process") {
-    Component(routes, "Thread API", "FastAPI/Pydantic", "Thread, message and confirmation endpoints.")
-    Component(graph, "Agent graph", "LangGraph + DSPy", "Routes requests; interprets and assesses evidence; pauses for booking decisions.")
-    Component(retrieval, "Data retrieval", "Parameterized SQL + semantic search", "Runs factual queries and retrieves verified text evidence.")
-    Component(booking, "Booking action", "Python/SQLite transaction", "Writes one confirmed booking and receipt, or records rejection.")
-  }
+    subgraph ROUTES["🧩 GRAPH ROUTES / COMPONENTS"]
+      direction LR
+      MODEL["🗣️ DSPy model steps<br/>interpret · plan search · assess evidence"]
+      FACTS["📊 Structured query service<br/>fixed SQL · bound parameters"]
+      SEMANTIC["🔎 Semantic retrieval<br/>embedding search · source verification"]
+      BOOKING["✅ Booking action<br/>validate · interrupt · confirm / reject"]
+    end
 
-  Rel(web, routes, "HTTP JSON")
-  Rel(routes, graph, "Invoke / resume")
-  Rel(graph, retrieval, "Queries")
-  Rel(graph, booking, "Confirm action")
-  Rel(graph, data, "Checkpoint")
-  Rel(retrieval, data, "Read facts / vectors")
-  Rel(booking, data, "Confirmed write")
-  Rel(graph, foundry, "Reasoning", "HTTPS")
-  Rel(retrieval, foundry, "Embeddings", "HTTPS")
-  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
+    GRAPH --> MODEL
+    GRAPH --> FACTS
+    GRAPH --> SEMANTIC
+    GRAPH --> BOOKING
+  end
+
+  subgraph DATA["🗄️ SQLITE DATA FILES · SEPARATE RESPONSIBILITIES"]
+    direction LR
+    PSA[("Operational PSA<br/>source tables + receipts")]
+    STATE[("Checkpoints<br/>conversation state")]
+    VECTORS[("Semantic index<br/>cached embeddings")]
+  end
+
+  WEB -->|HTTP · JSON| API
+  GRAPH -->|persist / resume| STATE
+  FACTS -->|parameterized reads| PSA
+  SEMANTIC -->|retrieve / verify| VECTORS
+  SEMANTIC -->|join verified facts| PSA
+  BOOKING -->|confirmed insert only| PSA
+  MODEL -->|reasoning calls| FOUNDRY
+  SEMANTIC -->|embedding calls| FOUNDRY
+
+  classDef app fill:#292b2f,stroke:#d6d8da,stroke-width:1.5px,color:#ffffff
+  classDef data fill:#36393d,stroke:#d6d8da,stroke-width:1.5px,color:#ffffff
+  classDef external fill:#3b3e42,stroke:#c5c7ca,stroke-width:1.5px,color:#ffffff
+  class WEB,FOUNDRY external
+  class API,GRAPH,MODEL,FACTS,SEMANTIC,BOOKING app
+  class PSA,STATE,VECTORS data
+  style BACKEND fill:#45484c,stroke:#d4d6d8,stroke-width:2px,color:#ffffff
+  style ROUTES fill:#3d4044,stroke:#c4c6c8,color:#ffffff
+  style DATA fill:#3d4044,stroke:#c4c6c8,color:#ffffff
 ```
 
-## Production boundary
+## Boundary and production scope
 
-These views capture local software and data boundaries only. A production C4 deployment view, hosting topology, identity boundary, network rules, secrets management, backup/recovery, distributed concurrency and operational ownership remain undecided. Those decisions should be made before treating these diagrams as a production architecture.
+The C4 levels above are a take-home **as-built** model. A production deployment view still needs decisions about hosting, identity, network rules, secrets, recovery, distributed concurrency and operational ownership. The README's separate flow diagram shows the end-user request and booking-confirmation path.

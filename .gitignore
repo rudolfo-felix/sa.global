@@ -1,0 +1,13 @@
+.env
+backend/.venv/
+backend/py311/
+testenv/
+__pycache__/
+.pytest_cache/
+data/runtime/
+data/index/
+data/input/*
+!data/input/.gitkeep
+node_modules/
+frontend/dist/
+

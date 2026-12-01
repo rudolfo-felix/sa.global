@@ -56,31 +56,26 @@ C4Component
   title C4 L3 · API and agent components
 
   Container(web, "Chat UI", "React/Vite", "Conversation interface.")
-  ContainerDb(data, "Local SQLite files", "SQLite", "Separate operational PSA, checkpoint and semantic-index files.")
+  ContainerDb(data, "Local SQLite stores", "SQLite files", "Operational PSA copy, graph checkpoints and semantic index; stored in separate files.")
   System_Ext(foundry, "Azure AI Foundry", "Chat and embedding deployments.")
 
   Container_Boundary(backend, "Python API and agent process") {
     Component(routes, "Thread API", "FastAPI/Pydantic", "Thread, message and confirmation endpoints.")
-    Component(graph, "Conversation graph", "LangGraph", "Routes requests and interrupts/resumes confirmed actions.")
-    Component(modelSteps, "Reasoning modules", "DSPy/Pydantic", "Interprets, plans semantic searches and assesses evidence.")
-    Component(sqlOps, "Structured queries", "Parameterized SQLite", "Runs fixed factual queries and returns SQL with results.")
-    Component(semantic, "Semantic retrieval", "Azure embeddings + local similarity", "Retrieves text and verifies candidate facts.")
+    Component(graph, "Agent graph", "LangGraph + DSPy", "Routes requests; interprets and assesses evidence; pauses for booking decisions.")
+    Component(retrieval, "Data retrieval", "Parameterized SQL + semantic search", "Runs factual queries and retrieves verified text evidence.")
     Component(booking, "Booking action", "Python/SQLite transaction", "Writes one confirmed booking and receipt, or records rejection.")
   }
 
   Rel(web, routes, "HTTP JSON")
   Rel(routes, graph, "Invoke / resume")
-  Rel(graph, modelSteps, "Reasoning")
-  Rel(graph, sqlOps, "Factual query")
-  Rel(graph, semantic, "Semantic query")
-  Rel(graph, booking, "Confirmed action")
-  Rel(graph, data, "Checkpoint state")
-  Rel(sqlOps, data, "Bound SQL")
-  Rel(semantic, data, "Search / verify facts")
-  Rel(booking, data, "Confirmed insert")
-  Rel(modelSteps, foundry, "Chat model", "HTTPS")
-  Rel(semantic, foundry, "Embeddings", "HTTPS")
-  UpdateLayoutConfig($c4ShapeInRow="1", $c4BoundaryInRow="1")
+  Rel(graph, retrieval, "Queries")
+  Rel(graph, booking, "Confirm action")
+  Rel(graph, data, "Checkpoint")
+  Rel(retrieval, data, "Read facts / vectors")
+  Rel(booking, data, "Confirmed write")
+  Rel(graph, foundry, "Reasoning", "HTTPS")
+  Rel(retrieval, foundry, "Embeddings", "HTTPS")
+  UpdateLayoutConfig($c4ShapeInRow="2", $c4BoundaryInRow="1")
 ```
 
 ## Production boundary

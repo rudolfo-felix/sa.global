@@ -32,12 +32,12 @@ The supplied PSA database is copied into local SQLite during setup, so it is sho
 ## L2 · Containers
 
 ```mermaid
-flowchart TB
+flowchart LR
   MANAGER["👤 Resourcing Manager"]
   FOUNDRY["☁️ Azure AI Foundry<br/>chat + embedding deployments"]
 
   subgraph SYSTEM["🏛️ RESOURCING ASSISTANT · LOCAL SYSTEM"]
-    direction TB
+    direction LR
 
     subgraph UX["💬 EXPERIENCE"]
       WEB["🖥️ Chat UI<br/>React · Vite<br/>thread history · tables · SQL · booking card"]
@@ -82,12 +82,12 @@ flowchart TB
 ## L3 · Backend components
 
 ```mermaid
-flowchart TB
+flowchart LR
   WEB["🖥️ React chat<br/>external client"]
   FOUNDRY["☁️ Azure AI Foundry<br/>chat + embeddings"]
 
   subgraph BACKEND["⚙️ PYTHON API + AGENT CONTAINER"]
-    direction TB
+    direction LR
     API["🌐 Thread API<br/>FastAPI + Pydantic"]
     GRAPH["🧠 Conversation graph<br/>LangGraph · conditional edges · SQLite checkpointer"]
     API -->|messages · history · decisions| GRAPH

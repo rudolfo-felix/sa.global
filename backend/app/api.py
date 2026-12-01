@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Any, Literal, Union, Annotated
 from . import config
@@ -13,6 +14,13 @@ async def lifespan(app: FastAPI):
     yield
 
 app=FastAPI(title="Resourcing Assistant API",version="1.0.0",lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1):517[0-9]$",
+    allow_credentials=False,
+    allow_methods=["GET","POST"],
+    allow_headers=["Content-Type"],
+)
 
 class MessageRequest(BaseModel): text: str=Field(min_length=1,max_length=4000)
 class ConfirmRequest(BaseModel): action_id: str=Field(min_length=1); decision: Literal["approve","reject"]

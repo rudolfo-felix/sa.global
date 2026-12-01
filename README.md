@@ -24,7 +24,7 @@ npm ci
 npm run dev
 ```
 
-Open http://localhost:5173. Foundry resource: `takehome-candidate1-foundry`. Deployments `gpt-4.1-mini` and `text-embedding-3-small` each have a 100,000 TPM cap. The monthly budget is `takehome-candidate1-budget` (USD 100). Use batching and reuse the semantic index when building out a larger corpus.
+Open the URL printed by Vite (normally http://localhost:5173). If that port is occupied, Vite automatically selects the next free port. The API permits only local Vite origins on ports 5170–5179. Foundry resource: `takehome-candidate1-foundry`. Deployments `gpt-4.1-mini` and `text-embedding-3-small` each have a 100,000 TPM cap. The monthly budget is `takehome-candidate1-budget` (USD 100). Use batching and reuse the semantic index when building out a larger corpus.
 
 ## Evaluation and tests
 
